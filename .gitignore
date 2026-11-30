@@ -7,3 +7,12 @@ raw_data/
 runs/
 data/
 .DS_Store
+.ruff_cache/
+.import_linter_cache/
+.hypothesis/
+.pytest_cache/
+.mypy_cache/
+.venv/
+.coverage
+*.db
+*.sqlite
