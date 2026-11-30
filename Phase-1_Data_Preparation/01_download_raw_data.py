@@ -41,6 +41,18 @@ DOWNLOAD_TARGETS = {
         "filename": "clingen_gene_disease_validity.csv",
         "description": "ClinGen Gene-Disease Clinical Validity Curations",
         "extract": False
+    },
+    "clinvar_submissions": {
+        "url": "https://ftp.ncbi.nlm.nih.gov/pub/clinvar/tab_delimited/submission_summary.txt.gz",
+        "filename": "submission_summary.txt.gz",
+        "description": "ClinVar Lab Submission Evidence & Review Statuses",
+        "extract": False
+    },
+    "clinvar_gene_conditions": {
+        "url": "https://ftp.ncbi.nlm.nih.gov/pub/clinvar/tab_delimited/gene_condition_source_id",
+        "filename": "gene_condition_source_id.txt",
+        "description": "ClinVar Gene-to-Condition Ontology Mappings",
+        "extract": False
     }
 }
 
