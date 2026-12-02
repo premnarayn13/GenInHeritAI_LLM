@@ -204,3 +204,84 @@ class EvidenceItemRow(Base):
     __table_args__ = (Index("ix_evidence_fam_ver", "family_id", "first_version", "retired_version"),)
 
 
+class IngestionRow(Base):
+    __tablename__ = "ingestions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    family_id: Mapped[str] = mapped_column(String(64), ForeignKey("families.id", ondelete="CASCADE"), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    format: Mapped[str] = mapped_column(String(32), nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    bytes_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    uploaded_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    summary_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    payload_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    resulting_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_ingestions_fam_sha", "family_id", "sha256"),)
+
+
+class IngestionIssueRow(Base):
+    __tablename__ = "ingestion_issues"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    ingestion_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("ingestions.id", ondelete="CASCADE"), nullable=False
+    )
+    family_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
+    json_path: Mapped[str] = mapped_column(String(256), nullable=False, default="$")
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ConversationRow(Base):
+    __tablename__ = "conversations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    family_id: Mapped[str] = mapped_column(String(64), ForeignKey("families.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    role_at_creation: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_conversations_fam_user", "family_id", "user_id"),)
+
+
+class MessageRow(Base):
+    __tablename__ = "messages"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    family_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    author: Mapped[str] = mapped_column(String(16), nullable=False)
+    run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    content_enc: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    entities_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (UniqueConstraint("conversation_id", "seq", name="uq_message_conv_seq"),)
+
+
+class SessionEntityRow(Base):
+    __tablename__ = "session_entities"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    family_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    slot_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    entity_ref: Mapped[str] = mapped_column(String(128), nullable=False)
+    last_turn_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    salience: Mapped[float] = mapped_column(Float, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
