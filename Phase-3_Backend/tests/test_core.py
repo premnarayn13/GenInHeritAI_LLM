@@ -140,3 +140,240 @@ def test_clock_and_ids() -> None:
         ulid_gen.new("unknown")
 
 
+def test_encryption_aad_uniqueness_and_key_rotation() -> None:
+    mk1 = b"1" * 32
+    mk2 = b"2" * 32
+    with pytest.raises(ValueError):
+        generate_dek() and wrap_dek(b"short", mk1)
+    with pytest.raises(ValueError):
+        unwrap_dek(b"short", mk1)
+
+    dek = generate_dek()
+    wrapped1 = wrap_dek(dek, mk1, family_id="fam_01")
+    assert unwrap_dek(wrapped1, mk1, family_id="fam_01") == dek
+
+    ct1 = encrypt_field("secret text", dek, table="messages", column="content_enc", row_id="msg_1")
+    ct2 = encrypt_field("secret text", dek, table="messages", column="content_enc", row_id="msg_1")
+    assert ct1 != ct2
+    assert decrypt_field(ct1, dek, table="messages", column="content_enc", row_id="msg_1") == "secret text"
+
+    with pytest.raises(ValueError):
+        decrypt_field(
+            base64.b64encode(b"tiny").decode("ascii"), dek, table="messages", column="content_enc", row_id="msg_1"
+        )
+    with pytest.raises(InvalidTag):
+        decrypt_field(ct1, dek, table="messages", column="content_enc", row_id="msg_2")
+
+    wrapped2 = rotate_master_key(wrapped1, mk1, mk2, family_id="fam_01")
+    dek2 = unwrap_dek(wrapped2, mk2, family_id="fam_01")
+    assert dek2 == dek
+    assert decrypt_field(ct1, dek2, table="messages", column="content_enc", row_id="msg_1") == "secret text"
+
+
+def test_jwt_rotation_leeway_and_authorize() -> None:
+    priv1, pub1 = _rsa_keypair()
+    _, pub2 = _rsa_keypair()
+    clock = UtcClock()
+
+    tok = create_access_token(
+        subject="usr_1",
+        role="CLINICIAN",
+        fam={"fam_1": "write"},
+        algorithm="RS256",
+        private_key_pem=priv1,
+        kid="kid-v1",
+        issuer="https://geninherit.local",
+        audience="geninherit-workbench",
+        clock=clock,
+        cohort_scopes=["coh_1"],
+        released_views={"fam_1": True},
+        session_id="ses_1",
+    )
+    principal = decode_access_token(
+        tok,
+        algorithm="RS256",
+        public_keys={"kid-v1": pub1, "kid-v2": pub2},
+        issuer="https://geninherit.local",
+        audience="geninherit-workbench",
+    )
+    assert principal.user_id == "usr_1"
+    assert principal.cohort_scopes == ("coh_1",)
+    scope = authorize(principal, family_id="fam_1", cohort_id="coh_1", required_level=AccessLevel.WRITE)
+    assert scope.family_id == "fam_1"
+
+    # Admin bypass + cohort scope failure + researcher/patient restrictions
+    admin = Principal(user_id="adm_1", role="ADMIN")
+    assert authorize(admin, family_id="fam_any").required_level == AccessLevel.READ
+    with pytest.raises(ScopeError):
+        authorize(principal, cohort_id="coh_missing")
+    with pytest.raises(PolicyError):
+        authorize(Principal(user_id="u", role="UNKNOWN_ROLE"), family_id="fam_1")
+    with pytest.raises(PolicyError):
+        authorize(principal, family_id="fam_1", allowed_roles=frozenset({"RESEARCHER"}))
+    with pytest.raises(PolicyError):
+        authorize(principal, family_id="fam_1", required_level=AccessLevel.ADMIN)
+    with pytest.raises(PolicyError):
+        authorize(
+            Principal(user_id="r1", role="RESEARCHER", family_scopes={"fam_real": AccessLevel.READ}),
+            family_id="fam_real",
+            is_synthetic_family=False,
+        )
+    patient_scope = authorize(
+        Principal(user_id="p1", role="PATIENT_MEDIATED", family_scopes={"fam_1": AccessLevel.READ}),
+        family_id="fam_1",
+    )
+    assert patient_scope.released_view_only is True
+
+    # Unknown kid / forbidden alg / invalid tokens
+    with pytest.raises(ValueError, match="forbidden"):
+        create_access_token(
+            subject="usr_1",
+            role="CLINICIAN",
+            fam={},
+            algorithm="HS256",
+            private_key_pem="secret",
+            kid="k",
+            issuer="i",
+            audience="a",
+            clock=clock,
+        )
+    with pytest.raises(AuthError):
+        decode_access_token(
+            "not-a-jwt",
+            algorithm="RS256",
+            public_keys={"kid-v1": pub1},
+            issuer="https://geninherit.local",
+            audience="geninherit-workbench",
+        )
+    with pytest.raises(AuthError):
+        decode_access_token(
+            tok,
+            algorithm="RS256",
+            public_keys={"kid-v2": pub2},
+            issuer="https://geninherit.local",
+            audience="geninherit-workbench",
+        )
+    with pytest.raises(AuthError):
+        decode_access_token(
+            tok,
+            algorithm="ES256",
+            public_keys={"kid-v1": pub1},
+            issuer="https://geninherit.local",
+            audience="geninherit-workbench",
+        )
+    with pytest.raises(AuthError):
+        decode_access_token(
+            tok,
+            algorithm="RS256",
+            public_keys={"kid-v1": pub1},
+            issuer="https://wrong-issuer",
+            audience="geninherit-workbench",
+        )
+
+    # Wrong typ or bad fam claim
+    bad_typ = jwt.encode(
+        {
+            "iss": "https://geninherit.local",
+            "aud": "geninherit-workbench",
+            "sub": "u1",
+            "role": "CLINICIAN",
+            "fam": {"f1": "read"},
+            "iat": int(clock.now().timestamp()),
+            "exp": int((clock.now() + timedelta(minutes=5)).timestamp()),
+            "jti": "j1",
+            "typ": "refresh",
+        },
+        priv1,
+        algorithm="RS256",
+        headers={"kid": "kid-v1"},
+    )
+    with pytest.raises(AuthError):
+        decode_access_token(
+            bad_typ,
+            algorithm="RS256",
+            public_keys={"kid-v1": pub1},
+            issuer="https://geninherit.local",
+            audience="geninherit-workbench",
+        )
+
+    bad_fam_type = jwt.encode(
+        {
+            "iss": "https://geninherit.local",
+            "aud": "geninherit-workbench",
+            "sub": "u1",
+            "role": "CLINICIAN",
+            "fam": "not-a-dict",
+            "iat": int(clock.now().timestamp()),
+            "exp": int((clock.now() + timedelta(minutes=5)).timestamp()),
+            "jti": "j2",
+            "typ": "access",
+        },
+        priv1,
+        algorithm="RS256",
+        headers={"kid": "kid-v1"},
+    )
+    with pytest.raises(AuthError, match="fam"):
+        decode_access_token(
+            bad_fam_type,
+            algorithm="RS256",
+            public_keys={"kid-v1": pub1},
+            issuer="https://geninherit.local",
+            audience="geninherit-workbench",
+        )
+
+    bad_fam_level = jwt.encode(
+        {
+            "iss": "https://geninherit.local",
+            "aud": "geninherit-workbench",
+            "sub": "u1",
+            "role": "CLINICIAN",
+            "fam": {"f1": "superroot"},
+            "iat": int(clock.now().timestamp()),
+            "exp": int((clock.now() + timedelta(minutes=5)).timestamp()),
+            "jti": "j3",
+            "typ": "access",
+        },
+        priv1,
+        algorithm="RS256",
+        headers={"kid": "kid-v1"},
+    )
+    with pytest.raises(AuthError, match="access level"):
+        decode_access_token(
+            bad_fam_level,
+            algorithm="RS256",
+            public_keys={"kid-v1": pub1},
+            issuer="https://geninherit.local",
+            audience="geninherit-workbench",
+        )
+
+    with pytest.raises(ScopeError):
+        authorize(principal, family_id="fam_missing")
+    with pytest.raises(PolicyError, match="Student"):
+        authorize(
+            Principal(user_id="s1", role="STUDENT", family_scopes={"fam_real": AccessLevel.READ}),
+            family_id="fam_real",
+            is_synthetic_family=False,
+        )
+
+    expired = create_access_token(
+        subject="usr_1",
+        role="CLINICIAN",
+        fam={"fam_1": "read"},
+        algorithm="RS256",
+        private_key_pem=priv1,
+        kid="kid-v1",
+        issuer="https://geninherit.local",
+        audience="geninherit-workbench",
+        clock=FrozenClock(datetime(2020, 1, 1, tzinfo=UTC)),
+        expires_in=timedelta(minutes=1),
+    )
+    with pytest.raises(AuthError):
+        decode_access_token(
+            expired,
+            algorithm="RS256",
+            public_keys={"kid-v1": pub1},
+            issuer="https://geninherit.local",
+            audience="geninherit-workbench",
+        )
+
+
