@@ -377,3 +377,82 @@ def test_jwt_rotation_leeway_and_authorize() -> None:
         )
 
 
+def test_passwords_throttle_and_text_sanitization() -> None:
+    with pytest.raises(ValidationError):
+        hash_password("short")
+    h = hash_password("correct-horse-battery-staple")
+    assert verify_password("correct-horse-battery-staple", h)
+    assert not verify_password("wrong-password", h)
+    assert not verify_password("any", None)
+    assert hash_token("tok") == hash_token("tok")
+    assert hash_email(" User@Example.com ") == hash_email("user@example.com")
+
+    clock = FrozenClock()
+    throttle = LoginThrottle(clock=clock, max_attempts=5)
+    assert throttle.check_allowed("user@hash") == 0.0
+    for _ in range(5):
+        throttle.record_failure("user@hash")
+    assert throttle.check_allowed("user@hash") > 0.0
+    clock.advance(10.0)
+    assert throttle.check_allowed("user@hash") == 0.0
+    clock.advance(400.0)
+    throttle.record_failure("user@hash")
+    throttle.record_success("user@hash")
+
+    assert sanitize_user_text("  What about ï¬€? ") == "What about ff?"
+    with pytest.raises(ValidationError):
+        sanitize_user_text(123)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        sanitize_user_text("   ")
+    with pytest.raises(ValidationError):
+        sanitize_user_text("bad\x00input")
+
+
+async def test_circuit_breaker_and_bulkhead_transitions() -> None:
+    clock = FrozenClock()
+    breaker = CircuitBreaker(name="test", failure_threshold=2, recovery_timeout=10.0, clock=clock)
+    assert breaker.state == BreakerState.CLOSED
+
+    async with breaker.call():
+        pass
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            async with breaker.call():
+                raise RuntimeError("boom")
+    assert breaker.state == BreakerState.OPEN
+
+    with pytest.raises(AppError) as err:
+        async with breaker.call():
+            pass
+    assert err.value.code == ErrorCode.E_TIER2
+
+    clock.advance(11.0)
+    with pytest.raises(RuntimeError):
+        async with breaker.call():
+            raise RuntimeError("half-open failure")
+    assert breaker.state == BreakerState.OPEN
+
+    clock.advance(11.0)
+    async with breaker.call():
+        pass
+    assert breaker.state == BreakerState.CLOSED
+
+    bh = Bulkhead(1, "llm")
+    async with bh.acquire():
+        with pytest.raises(AppError):
+            async with bh.acquire(timeout_s=0.05):
+                pass
+
+    attempts = [0]
+
+    @make_idempotent_retry(max_attempts=2, min_wait=0.0, max_wait=0.0)
+    async def flaky() -> str:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise TimeoutError("transient")
+        return "ok"
+
+    assert await flaky() == "ok"
+
+
