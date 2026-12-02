@@ -1,4 +1,4 @@
-﻿"""Core primitive tests: config, clock, ids, encryption, security, resilience, SSRF, logging."""
+"""Core primitive tests: config, clock, ids, encryption, security, resilience, SSRF, logging."""
 
 from __future__ import annotations
 
@@ -399,7 +399,7 @@ def test_passwords_throttle_and_text_sanitization() -> None:
     throttle.record_failure("user@hash")
     throttle.record_success("user@hash")
 
-    assert sanitize_user_text("  What about ï¬€? ") == "What about ff?"
+    assert sanitize_user_text("  What about ﬀ? ") == "What about ff?"
     with pytest.raises(ValidationError):
         sanitize_user_text(123)  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
@@ -456,3 +456,61 @@ async def test_circuit_breaker_and_bulkhead_transitions() -> None:
     assert await flaky() == "ok"
 
 
+def test_ssrf_metrics_errors_and_phi_log_scrubbing(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert validate_outbound_url("https://api.groq.com/v1/chat", allowed_hosts=("api.groq.com",)).startswith("https")
+    with pytest.raises(ValidationError):
+        validate_outbound_url("http://api.groq.com/v1", allowed_hosts=("api.groq.com",))
+    with pytest.raises(ValidationError):
+        validate_outbound_url("https://", allowed_hosts=("api.groq.com",))
+    with pytest.raises(ValidationError):
+        validate_outbound_url("https://127.0.0.1/admin", allowed_hosts=("127.0.0.1",))
+    with pytest.raises(ValidationError):
+        validate_outbound_url("https://evil.example/v1", allowed_hosts=("api.groq.com",))
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 443))],
+    )
+    with pytest.raises(ValidationError, match="private"):
+        validate_outbound_url("https://api.groq.com/v1", allowed_hosts=("api.groq.com",), resolve_dns=True)
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))],
+    )
+    assert validate_outbound_url("https://api.groq.com/v1", allowed_hosts=("api.groq.com",), resolve_dns=True)
+
+    internal = AppError(ErrorCode.E_INTERNAL, "SELECT * FROM users WHERE secret=xyz", extra={"secret": "nope"})
+    prob = internal.to_problem(request_id="req_123")
+    assert "SELECT" not in str(prob["detail"])
+    assert "secret" not in prob
+    assert prob["request_id"] == "req_123"
+
+    err_custom = AppError(ErrorCode.E_VALIDATION, "bad input", status_override=400, extra={"field": "x"})
+    assert err_custom.to_problem()["status"] == 400
+    assert err_custom.to_problem()["field"] == "x"
+    assert ConflictError("dup").status_code == 409
+    assert RateLimitError(retry_after=10).retry_after == 10
+    assert ResourceLimitError().status_code == 413
+    assert len(hash_family_id("fam_1")) == 16
+    assert b"runs_total" in render_prometheus_metrics()
+
+    configure_logging("INFO", json_logs=False)
+    configure_logging("INFO", json_logs=True)
+    log = get_logger("test_phi")
+    with caplog.at_level(logging.INFO), phi_scrub_context(["CANARY_PATIENT_DOE"]):
+        log.info(
+            "test_msg",
+            name="Alice",
+            nested={"email": "alice@example.com", "items": ["CANARY_PATIENT_DOE", 42]},
+            msg="Contact CANARY_PATIENT_DOE at alice@example.com or NM_000277.3:c.1A>G",
+        )
+    joined = "\n".join(rec.message for rec in caplog.records)
+    assert "Alice" not in joined
+    assert "CANARY_PATIENT_DOE" not in joined
+    assert "alice@example.com" not in joined
+    assert "NM_000277.3" not in joined
