@@ -96,3 +96,111 @@ class LedgerVersionRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class IndividualRow(Base):
+    __tablename__ = "individuals"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    family_id: Mapped[str] = mapped_column(String(64), ForeignKey("families.id", ondelete="CASCADE"), nullable=False)
+    pedigree_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    sex: Mapped[str] = mapped_column(String(16), nullable=False)
+    karyotype: Mapped[str] = mapped_column(String(32), nullable=False, default="46,XX")
+    affected_status: Mapped[str] = mapped_column(String(16), nullable=False, default="UNKNOWN")
+    birth_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    death_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_proband: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_ghost: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    twin_group_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    twin_zygosity: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    meta_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
+    first_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    retired_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_individuals_fam_ver", "family_id", "first_version", "retired_version"),)
+
+
+class GenomicEdgeRow(Base):
+    __tablename__ = "genomic_edges"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    family_id: Mapped[str] = mapped_column(String(64), ForeignKey("families.id", ondelete="CASCADE"), nullable=False)
+    edge_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    parent_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    child_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    certainty: Mapped[str] = mapped_column(String(32), nullable=False, default="STATED")
+    verification_method: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    first_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    retired_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_genomic_edges_fam_ver", "family_id", "first_version", "retired_version"),)
+
+
+class VariantRecordRow(Base):
+    __tablename__ = "variant_records"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    family_id: Mapped[str] = mapped_column(String(64), ForeignKey("families.id", ondelete="CASCADE"), nullable=False)
+    individual_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    locus_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    chromosome: Mapped[str] = mapped_column(String(16), nullable=False)
+    pos_start: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    pos_end: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    hgvs_c: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    hgvs_p: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    hgvs_g: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    gene_symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    transcript: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    zygosity: Mapped[str] = mapped_column(String(32), nullable=False)
+    vaf: Mapped[float | None] = mapped_column(Float, nullable=True)
+    epistemic_state: Mapped[str] = mapped_column(String(32), nullable=False)
+    unknown_subtype: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    assay_scope_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    evidence_tier: Mapped[str] = mapped_column(String(8), nullable=False, default="T1")
+    evidence_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lifted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    homology_risk: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    first_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    retired_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_variants_fam_ver", "family_id", "first_version", "retired_version"),)
+
+
+class PhenotypeObservationRow(Base):
+    __tablename__ = "phenotype_observations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    family_id: Mapped[str] = mapped_column(String(64), ForeignKey("families.id", ondelete="CASCADE"), nullable=False)
+    individual_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    hpo_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    hpo_label: Mapped[str] = mapped_column(String(256), nullable=False)
+    onset_age: Mapped[float | None] = mapped_column(Float, nullable=True)
+    epistemic_state: Mapped[str] = mapped_column(String(32), nullable=False, default="VERIFIED_PRESENT")
+    evidence_tier: Mapped[str] = mapped_column(String(8), nullable=False, default="T2")
+    evidence_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    first_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    retired_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_phenotypes_fam_ver", "family_id", "first_version", "retired_version"),)
+
+
+class EvidenceItemRow(Base):
+    __tablename__ = "evidence_items"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    family_id: Mapped[str] = mapped_column(String(64), ForeignKey("families.id", ondelete="CASCADE"), nullable=False)
+    tier: Mapped[str] = mapped_column(String(8), nullable=False)
+    lab_id: Mapped[str] = mapped_column(String(64), nullable=False, default="UNKNOWN")
+    clia_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    assay_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    assay_scope_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    report_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    first_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    retired_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_evidence_fam_ver", "family_id", "first_version", "retired_version"),)
+
+
