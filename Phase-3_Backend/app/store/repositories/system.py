@@ -1,4 +1,4 @@
-﻿"""System repositories: authentication, append-only audit log, and outbox job queue."""
+"""System repositories: authentication, append-only audit log, and outbox job queue."""
 
 from __future__ import annotations
 
@@ -176,3 +176,91 @@ class AuditRepository:
         return True, len(rows)
 
 
+class JobRepository:
+    """Database outbox queue with dedupe_key and dead-letter handling (Part 16.1)."""
+
+    def __init__(self, session: AsyncSession, clock: Clock, ids: IdProvider) -> None:
+        self._session = session
+        self._clock = clock
+        self._ids = ids
+
+    async def enqueue(
+        self,
+        *,
+        kind: str,
+        payload: dict[str, Any],
+        dedupe_key: str | None = None,
+        max_attempts: int = 5,
+    ) -> JobRow:
+        if dedupe_key is not None:
+            res = await self._session.execute(
+                select(JobRow).where(
+                    JobRow.dedupe_key == dedupe_key,
+                    JobRow.status.in_(("pending", "locked")),
+                )
+            )
+            existing = res.scalar_one_or_none()
+            if existing is not None:
+                return existing
+
+        now = self._clock.now()
+        row = JobRow(
+            id=self._ids.new("job"),
+            kind=kind,
+            payload_json=json.dumps(payload, sort_keys=True),
+            status="pending",
+            attempts=0,
+            max_attempts=max_attempts,
+            run_after=now,
+            locked_by=None,
+            locked_at=None,
+            last_error_code=None,
+            dedupe_key=dedupe_key,
+            created_at=now,
+        )
+        self._session.add(row)
+        await self._session.flush()
+        return row
+
+    async def claim_next(self, *, worker_id: str) -> JobRow | None:
+        now = self._clock.now()
+        stmt = (
+            select(JobRow)
+            .where(JobRow.status == "pending", JobRow.run_after <= now)
+            .order_by(JobRow.created_at.asc())
+            .limit(1)
+        )
+        if self._session.bind is not None and self._session.bind.dialect.name == "postgresql":
+            stmt = stmt.with_for_update(skip_locked=True)
+        res = await self._session.execute(stmt)
+        job = res.scalar_one_or_none()
+        if job is None:
+            return None
+        job.status = "locked"
+        job.locked_by = worker_id
+        job.locked_at = now
+        job.attempts += 1
+        await self._session.flush()
+        return job
+
+    async def mark_done(self, *, job_id: str) -> None:
+        await self._session.execute(update(JobRow).where(JobRow.id == job_id).values(status="done", locked_by=None))
+
+    async def mark_failed(self, *, job_id: str, error_code: str = ErrorCode.E_INTERNAL.value) -> str:
+        res = await self._session.execute(select(JobRow).where(JobRow.id == job_id))
+        job = res.scalar_one_or_none()
+        if job is None:
+            return "missing"
+        if job.attempts >= job.max_attempts:
+            job.status = "dead"
+        else:
+            job.status = "pending"
+            job.run_after = self._clock.now() + timedelta(seconds=2**job.attempts)
+        job.locked_by = None
+        job.last_error_code = error_code
+        await self._session.flush()
+        return job.status
+
+    async def list_jobs(self, *, limit: int = 100) -> list[JobRow]:
+        res = await self._session.execute(select(JobRow).order_by(JobRow.created_at.desc()).limit(min(limit, 100)))
+        return list(res.scalars().all())
