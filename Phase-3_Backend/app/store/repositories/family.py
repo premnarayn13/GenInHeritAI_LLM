@@ -1,4 +1,4 @@
-﻿"""Family and temporal ledger repository with mandatory AccessScope enforcement (Part 5.3-5.6)."""
+"""Family and temporal ledger repository with mandatory AccessScope enforcement (Part 5.3-5.6)."""
 
 from __future__ import annotations
 
@@ -347,3 +347,126 @@ class LedgerRepository:
         await self._session.flush()
         return ver_row
 
+    async def get_ledger_view(self, scope: AccessScope, *, version: int | None = None) -> dict[str, Any]:
+        """Return temporal snapshot view at `version` (or current) enforcing role views."""
+        family_id = _require_family_scope(scope)
+        fam = await self.get_family(scope)
+        target_ver = fam.current_version if version is None else version
+        if target_ver <= 0:
+            return {
+                "family_id": family_id,
+                "version": 0,
+                "is_synthetic": fam.is_synthetic,
+                "individuals": [],
+                "genomic_edges": [],
+                "variant_records": [],
+                "phenotype_observations": [],
+                "evidence_items": [],
+            }
+
+        res = await self._session.execute(
+            select(LedgerVersionRow).where(
+                LedgerVersionRow.family_id == family_id,
+                LedgerVersionRow.version == target_ver,
+            )
+        )
+        ver_row = res.scalar_one_or_none()
+        if ver_row is None:
+            raise ScopeError("Ledger version not found")
+
+        dek = await self.get_dek(scope)
+        raw = decrypt_field(
+            ver_row.payload_enc,
+            dek,
+            table="ledger_versions",
+            column="payload_enc",
+            row_id=f"{family_id}:{target_ver}",
+        )
+        data: dict[str, Any] = json.loads(raw)
+        data["content_hash"] = ver_row.content_hash
+        data["is_synthetic"] = fam.is_synthetic
+
+        if scope.released_view_only:
+            data["evidence_items"] = []
+            for var in data.get("variant_records", []):
+                var.pop("vaf", None)
+        return data
+
+    async def verify_version_hash(self, scope: AccessScope, *, version: int) -> bool:
+        """Recompute blake2b over decrypted version payload and compare to stored hash."""
+        family_id = _require_family_scope(scope)
+        res = await self._session.execute(
+            select(LedgerVersionRow).where(
+                LedgerVersionRow.family_id == family_id,
+                LedgerVersionRow.version == version,
+            )
+        )
+        ver_row = res.scalar_one_or_none()
+        if ver_row is None:
+            raise ScopeError("Ledger version not found")
+        dek = await self.get_dek(scope)
+        raw = decrypt_field(
+            ver_row.payload_enc,
+            dek,
+            table="ledger_versions",
+            column="payload_enc",
+            row_id=f"{family_id}:{version}",
+        )
+        payload = json.loads(raw)
+        return blake2b_hex(payload) == ver_row.content_hash
+
+    async def list_versions(self, scope: AccessScope) -> list[LedgerVersionRow]:
+        """List immutable version history for a family."""
+        family_id = _require_family_scope(scope)
+        await self.get_family(scope)
+        res = await self._session.execute(
+            select(LedgerVersionRow)
+            .where(LedgerVersionRow.family_id == family_id)
+            .order_by(LedgerVersionRow.version.desc())
+        )
+        return list(res.scalars().all())
+
+    async def set_legal_hold(self, scope: AccessScope, *, hold: bool) -> FamilyRow:
+        """Set or clear legal hold flag on a family."""
+        _require_family_scope(scope, min_level=AccessLevel.ADMIN)
+        fam = await self.get_family(scope)
+        fam.legal_hold = hold
+        await self._session.flush()
+        return fam
+
+    async def delete_family(self, scope: AccessScope) -> None:
+        """Delete family ledger/chat/graph/insight data unless under legal hold (Part 5.6).
+
+        Audit records in `audit_log` are retained (hashes and IDs only).
+        """
+        family_id = _require_family_scope(scope, min_level=AccessLevel.ADMIN)
+        fam = await self.get_family(scope)
+        if fam.legal_hold:
+            raise ConflictError("Family record is under legal hold and cannot be purged")
+
+        for tbl in (
+            ClaimEvidenceRow,
+            ClaimRow,
+            AnswerRow,
+            SessionEntityRow,
+            MessageRow,
+            RunRow,
+            ConversationRow,
+            IngestionIssueRow,
+            IngestionRow,
+            GraphEdgeRow,
+            GraphNodeRow,
+            InsightRow,
+            AdapterRow,
+            IndividualRow,
+            GenomicEdgeRow,
+            VariantRecordRow,
+            PhenotypeObservationRow,
+            EvidenceItemRow,
+            FamilyKeyRow,
+            FamilyAccessRow,
+        ):
+            await self._session.execute(delete(tbl).where(tbl.family_id == family_id))
+
+        await self._session.execute(delete(FamilyRow).where(FamilyRow.id == family_id))
+        await self._session.flush()
