@@ -1,4 +1,4 @@
-﻿"""Run, event store, step telemetry, answer, and claim provenance repository."""
+"""Run, event store, step telemetry, answer, and claim provenance repository."""
 
 from __future__ import annotations
 
@@ -232,3 +232,95 @@ class RunRepository:
         await self._session.merge(row)
         await self._session.flush()
 
+    async def save_answer(
+        self,
+        scope: AccessScope,
+        *,
+        run_id: str,
+        bundle: dict[str, Any],
+        core: dict[str, Any],
+        claims: list[dict[str, Any]],
+        dek: bytes,
+    ) -> AnswerRow:
+        fam_id = _scope_fam(scope)
+        await self.get_run(scope, run_id=run_id)
+        now = self._clock.now()
+        bundle_json = json.dumps(bundle, sort_keys=True)
+        core_json = json.dumps(core, sort_keys=True)
+        ans = AnswerRow(
+            run_id=run_id,
+            family_id=fam_id,
+            bundle_enc=encrypt_field(bundle_json, dek, table="answers", column="bundle_enc", row_id=run_id),
+            core_enc=encrypt_field(core_json, dek, table="answers", column="core_enc", row_id=run_id),
+            bundle_hash=blake2b_hex(bundle),
+            created_at=now,
+        )
+        self._session.add(ans)
+        await self._session.flush()
+        ev_rows: list[ClaimEvidenceRow] = []
+        for clm in claims:
+            clm_id = str(clm.get("id") or self._ids.new("claim"))
+            self._session.add(
+                ClaimRow(
+                    id=clm_id,
+                    run_id=run_id,
+                    family_id=fam_id,
+                    kind=str(clm["kind"]),
+                    text_enc=encrypt_field(str(clm["text"]), dek, table="claims", column="text_enc", row_id=clm_id),
+                    confidence_value=float(clm.get("confidence", {}).get("value", 0.0)),
+                    confidence_basis=str(clm.get("confidence", {}).get("basis", "")),
+                    created_at=now,
+                )
+            )
+            for ev_ref in clm.get("evidence_links", []):
+                ev_rows.append(
+                    ClaimEvidenceRow(
+                        id=self._ids.new("evidence"),
+                        claim_id=clm_id,
+                        family_id=fam_id,
+                        ref_type=str(ev_ref["ref_type"]),
+                        ref_id=str(ev_ref["ref_id"]),
+                        ledger_version=int(ev_ref.get("ledger_version", bundle.get("ledger_version", 1))),
+                        created_at=now,
+                    )
+                )
+        await self._session.flush()
+        if ev_rows:
+            self._session.add_all(ev_rows)
+            await self._session.flush()
+        return ans
+
+    async def get_answer(self, scope: AccessScope, *, run_id: str, dek: bytes) -> dict[str, Any]:
+        await self.get_run(scope, run_id=run_id)
+        res = await self._session.execute(select(AnswerRow).where(AnswerRow.run_id == run_id))
+        row = res.scalar_one_or_none()
+        if row is None:
+            raise ScopeError("Answer not found")
+        raw = decrypt_field(row.bundle_enc, dek, table="answers", column="bundle_enc", row_id=run_id)
+        data: dict[str, Any] = json.loads(raw)
+        return data
+
+    async def get_claim_provenance(self, scope: AccessScope, *, claim_id: str, dek: bytes) -> dict[str, Any]:
+        fam_id = _scope_fam(scope)
+        res = await self._session.execute(select(ClaimRow).where(ClaimRow.id == claim_id, ClaimRow.family_id == fam_id))
+        claim = res.scalar_one_or_none()
+        if claim is None:
+            raise ScopeError("Claim not found")
+        run = await self.get_run(scope, run_id=claim.run_id)
+        ev_res = await self._session.execute(select(ClaimEvidenceRow).where(ClaimEvidenceRow.claim_id == claim_id))
+        evidence_rows = [
+            {"ref_type": e.ref_type, "ref_id": e.ref_id, "ledger_version": e.ledger_version}
+            for e in ev_res.scalars().all()
+        ]
+        text = decrypt_field(claim.text_enc, dek, table="claims", column="text_enc", row_id=claim.id)
+        return {
+            "claim_id": claim.id,
+            "run_id": run.id,
+            "kind": claim.kind,
+            "text": text,
+            "confidence_value": claim.confidence_value,
+            "confidence_basis": claim.confidence_basis,
+            "plan_hash": run.plan_hash,
+            "ledger_version": run.ledger_version,
+            "evidence": evidence_rows,
+        }
