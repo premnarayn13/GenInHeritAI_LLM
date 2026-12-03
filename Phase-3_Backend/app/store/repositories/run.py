@@ -165,3 +165,70 @@ class RunRepository:
         await self._session.flush()
         return run
 
+    async def append_event(
+        self,
+        scope: AccessScope,
+        *,
+        run_id: str,
+        event_type: str,
+        data: dict[str, Any],
+        seq: int | None = None,
+    ) -> RunEventRow:
+        await self.get_run(scope, run_id=run_id)
+        if seq is None:
+            res = await self._session.execute(
+                select(func.coalesce(func.max(RunEventRow.seq), 0)).where(RunEventRow.run_id == run_id)
+            )
+            seq = int(res.scalar_one()) + 1
+        row = RunEventRow(
+            run_id=run_id,
+            seq=seq,
+            type=event_type,
+            data_json=json.dumps(data, sort_keys=True),
+            created_at=self._clock.now(),
+        )
+        self._session.add(row)
+        await self._session.flush()
+        return row
+
+    async def list_events_since(
+        self,
+        scope: AccessScope,
+        *,
+        run_id: str,
+        after_seq: int = 0,
+    ) -> list[RunEventRow]:
+        await self.get_run(scope, run_id=run_id)
+        res = await self._session.execute(
+            select(RunEventRow)
+            .where(RunEventRow.run_id == run_id, RunEventRow.seq > after_seq)
+            .order_by(RunEventRow.seq.asc())
+        )
+        return list(res.scalars().all())
+
+    async def record_step(
+        self,
+        scope: AccessScope,
+        *,
+        run_id: str,
+        node_id: str,
+        function_id: str,
+        status: str,
+        duration_ms: int,
+        cached: bool = False,
+        error_code: str | None = None,
+    ) -> None:
+        await self.get_run(scope, run_id=run_id)
+        row = RunStepRow(
+            run_id=run_id,
+            node_id=node_id,
+            function_id=function_id,
+            status=status,
+            duration_ms=duration_ms,
+            cached=cached,
+            error_code=error_code,
+            created_at=self._clock.now(),
+        )
+        await self._session.merge(row)
+        await self._session.flush()
+
