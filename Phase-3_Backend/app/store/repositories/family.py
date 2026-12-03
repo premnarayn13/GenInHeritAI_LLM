@@ -153,3 +153,197 @@ class LedgerRepository:
             raise ScopeError("Family encryption key not found")
         return unwrap_dek(row.wrapped_data_key, self._master_key, family_id=family_id)
 
+    async def commit_version(
+        self,
+        scope: AccessScope,
+        *,
+        expected_parent_version: int,
+        individuals: list[dict[str, Any]],
+        genomic_edges: list[dict[str, Any]],
+        variant_records: list[dict[str, Any]],
+        phenotype_observations: list[dict[str, Any]],
+        evidence_items: list[dict[str, Any]],
+        ingestion_id: str | None = None,
+    ) -> LedgerVersionRow:
+        """Create immutable ledger version N+1 with optimistic locking."""
+        family_id = _require_family_scope(scope, min_level=AccessLevel.WRITE)
+        fam = await self.get_family(scope)
+        if fam.current_version != expected_parent_version:
+            raise ConflictError(
+                f"Expected parent version {expected_parent_version}, current is {fam.current_version}",
+                code=ErrorCode.E_CONFLICT,
+            )
+
+        new_version = expected_parent_version + 1
+        now = self._clock.now()
+        dek = await self.get_dek(scope)
+
+        # Retire active rows prior to writing the new snapshot rows
+        for model in (
+            IndividualRow,
+            GenomicEdgeRow,
+            VariantRecordRow,
+            PhenotypeObservationRow,
+            EvidenceItemRow,
+        ):
+            await self._session.execute(
+                update(model)
+                .where(model.family_id == family_id, model.retired_version.is_(None))
+                .values(retired_version=new_version)
+            )
+
+        for ind in individuals:
+            ind_id = self._ids.new("individual")
+            self._session.add(
+                IndividualRow(
+                    id=ind_id,
+                    family_id=family_id,
+                    pedigree_id=str(ind["pedigree_id"]),
+                    sex=str(ind.get("sex", "UNKNOWN")),
+                    karyotype=str(ind.get("karyotype", "46,XX")),
+                    affected_status=str(ind.get("affected_status", "UNKNOWN")),
+                    birth_year=ind.get("birth_year"),
+                    death_year=ind.get("death_year"),
+                    is_proband=bool(ind.get("is_proband", False)),
+                    is_ghost=bool(ind.get("is_ghost", False)),
+                    twin_group_id=ind.get("twin_group_id"),
+                    twin_zygosity=ind.get("twin_zygosity"),
+                    meta_enc=encrypt_field(
+                        json.dumps(ind.get("metadata", {})),
+                        dek,
+                        table="individuals",
+                        column="meta_enc",
+                        row_id=ind_id,
+                    )
+                    if ind.get("metadata")
+                    else None,
+                    first_version=new_version,
+                    retired_version=None,
+                    created_at=now,
+                )
+            )
+
+        for edge in genomic_edges:
+            self._session.add(
+                GenomicEdgeRow(
+                    id=self._ids.new("edge"),
+                    family_id=family_id,
+                    edge_type=str(edge["edge_type"]),
+                    parent_id=str(edge["parent_id"]),
+                    child_id=str(edge["child_id"]),
+                    certainty=str(edge.get("certainty", "STATED")),
+                    verification_method=edge.get("verification_method"),
+                    first_version=new_version,
+                    retired_version=None,
+                    created_at=now,
+                )
+            )
+
+        for var in variant_records:
+            self._session.add(
+                VariantRecordRow(
+                    id=self._ids.new("variant"),
+                    family_id=family_id,
+                    individual_id=str(var["individual_id"]),
+                    locus_id=str(var.get("locus_id", var.get("gene_symbol", "UNKNOWN"))),
+                    chromosome=str(var.get("chromosome", "1")),
+                    pos_start=int(var.get("pos_start", 0)),
+                    pos_end=int(var.get("pos_end", 0)),
+                    hgvs_c=var.get("hgvs_c"),
+                    hgvs_p=var.get("hgvs_p"),
+                    hgvs_g=var.get("hgvs_g"),
+                    gene_symbol=str(var.get("gene_symbol", "UNKNOWN")),
+                    transcript=var.get("transcript"),
+                    zygosity=str(var.get("zygosity", "UNKNOWN")),
+                    vaf=var.get("vaf"),
+                    epistemic_state=str(var.get("epistemic_state", "STRICT_UNKNOWN")),
+                    unknown_subtype=var.get("unknown_subtype"),
+                    assay_scope_json=json.dumps(var.get("assay_scope", {}), sort_keys=True),
+                    evidence_tier=str(var.get("evidence_tier", "T1")),
+                    evidence_id=var.get("evidence_id"),
+                    lifted=bool(var.get("lifted", False)),
+                    homology_risk=bool(var.get("homology_risk", False)),
+                    first_version=new_version,
+                    retired_version=None,
+                    created_at=now,
+                )
+            )
+
+        for phe in phenotype_observations:
+            self._session.add(
+                PhenotypeObservationRow(
+                    id=self._ids.new("phenotype"),
+                    family_id=family_id,
+                    individual_id=str(phe["individual_id"]),
+                    hpo_id=str(phe["hpo_id"]),
+                    hpo_label=str(phe.get("hpo_label", phe["hpo_id"])),
+                    onset_age=phe.get("onset_age"),
+                    epistemic_state=str(phe.get("epistemic_state", "VERIFIED_PRESENT")),
+                    evidence_tier=str(phe.get("evidence_tier", "T2")),
+                    evidence_id=phe.get("evidence_id"),
+                    first_version=new_version,
+                    retired_version=None,
+                    created_at=now,
+                )
+            )
+
+        for ev in evidence_items:
+            self._session.add(
+                EvidenceItemRow(
+                    id=self._ids.new("evidence"),
+                    family_id=family_id,
+                    tier=str(ev.get("tier", "T1")),
+                    lab_id=str(ev.get("lab_id", "UNKNOWN")),
+                    clia_id=ev.get("clia_id"),
+                    assay_type=str(ev.get("assay_type", "UNKNOWN")),
+                    assay_scope_json=json.dumps(ev.get("assay_scope", {}), sort_keys=True),
+                    report_date=ev.get("report_date"),
+                    first_version=new_version,
+                    retired_version=None,
+                    created_at=now,
+                )
+            )
+
+        normalised_payload: dict[str, Any] = {
+            "family_id": family_id,
+            "version": new_version,
+            "individuals": sorted(individuals, key=lambda x: str(x["pedigree_id"])),
+            "genomic_edges": sorted(
+                genomic_edges,
+                key=lambda x: (str(x["edge_type"]), str(x["parent_id"]), str(x["child_id"])),
+            ),
+            "variant_records": sorted(
+                variant_records,
+                key=lambda x: (str(x["individual_id"]), str(x.get("locus_id", "")), str(x.get("hgvs_c", ""))),
+            ),
+            "phenotype_observations": sorted(
+                phenotype_observations,
+                key=lambda x: (str(x["individual_id"]), str(x["hpo_id"])),
+            ),
+            "evidence_items": sorted(evidence_items, key=lambda x: str(x.get("id", ""))),
+        }
+        digest = blake2b_hex(normalised_payload)
+        payload_enc = encrypt_field(
+            json.dumps(normalised_payload, sort_keys=True),
+            dek,
+            table="ledger_versions",
+            column="payload_enc",
+            row_id=f"{family_id}:{new_version}",
+        )
+
+        ver_row = LedgerVersionRow(
+            family_id=family_id,
+            version=new_version,
+            parent_version=expected_parent_version,
+            content_hash=digest,
+            committed_by=scope.principal_id,
+            ingestion_id=ingestion_id,
+            payload_enc=payload_enc,
+            schema_version=1,
+            created_at=now,
+        )
+        self._session.add(ver_row)
+        fam.current_version = new_version
+        await self._session.flush()
+        return ver_row
+
