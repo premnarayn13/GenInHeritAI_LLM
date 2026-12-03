@@ -1,0 +1,136 @@
+﻿"""System repositories: authentication, append-only audit log, and outbox job queue."""
+
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+from typing import Any
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.clock import Clock
+from app.core.encryption import rotate_master_key
+from app.core.errors import AuthError, ErrorCode
+from app.core.hashing import blake2b_hex
+from app.core.ids import IdProvider
+from app.core.security import AccessLevel, Principal, hash_email, hash_token
+from app.store.models import (
+    AuditLogRow,
+    FamilyAccessRow,
+    FamilyKeyRow,
+    JobRow,
+    RefreshTokenRow,
+    UserRow,
+)
+
+_AUDIT_GENESIS = "0" * 32
+
+
+class AuthRepository:
+    """User credential, refresh token, and master-key rotation repository."""
+
+    def __init__(self, session: AsyncSession, clock: Clock, ids: IdProvider) -> None:
+        self._session = session
+        self._clock = clock
+        self._ids = ids
+
+    async def create_user(
+        self,
+        *,
+        email: str,
+        display_name: str,
+        role: str,
+        password_hash: str,
+    ) -> UserRow:
+        row = UserRow(
+            id=self._ids.new("user"),
+            email_hash=hash_email(email),
+            display_name=display_name,
+            role=role,
+            password_hash=password_hash,
+            status="active",
+            created_at=self._clock.now(),
+        )
+        self._session.add(row)
+        await self._session.flush()
+        return row
+
+    async def get_user_by_email(self, email: str) -> UserRow | None:
+        eh = hash_email(email)
+        res = await self._session.execute(select(UserRow).where(UserRow.email_hash == eh))
+        return res.scalar_one_or_none()
+
+    async def get_principal(self, user_id: str) -> Principal:
+        u_res = await self._session.execute(select(UserRow).where(UserRow.id == user_id, UserRow.status == "active"))
+        user = u_res.scalar_one_or_none()
+        if user is None:
+            raise AuthError("User not found or inactive")
+        a_res = await self._session.execute(select(FamilyAccessRow).where(FamilyAccessRow.user_id == user_id))
+        fam_scopes: dict[str, AccessLevel] = {}
+        released: dict[str, bool] = {}
+        for acc in a_res.scalars().all():
+            fam_scopes[acc.family_id] = AccessLevel(acc.access_level)
+            released[acc.family_id] = bool(acc.released_view)
+        return Principal(
+            user_id=user.id,
+            role=user.role,
+            family_scopes=fam_scopes,
+            released_views=released,
+        )
+
+    async def issue_refresh_token(
+        self, *, user_id: str, raw_token: str, jti: str, ttl_days: int = 7
+    ) -> RefreshTokenRow:
+        now = self._clock.now()
+        row = RefreshTokenRow(
+            id=self._ids.new("event"),
+            user_id=user_id,
+            token_hash=hash_token(raw_token),
+            jti=jti,
+            expires_at=now + timedelta(days=ttl_days),
+            revoked_at=None,
+            created_at=now,
+        )
+        self._session.add(row)
+        await self._session.flush()
+        return row
+
+    async def rotate_refresh_token(self, *, raw_token: str, new_raw_token: str, new_jti: str) -> str:
+        th = hash_token(raw_token)
+        res = await self._session.execute(select(RefreshTokenRow).where(RefreshTokenRow.token_hash == th))
+        row = res.scalar_one_or_none()
+        now = self._clock.now()
+        exp = (
+            row.expires_at.replace(tzinfo=now.tzinfo)
+            if row and row.expires_at.tzinfo is None
+            else (row.expires_at if row else now)
+        )
+        if row is None or row.revoked_at is not None or exp <= now:
+            raise AuthError("Refresh token invalid or revoked")
+        row.revoked_at = now
+        await self.issue_refresh_token(user_id=row.user_id, raw_token=new_raw_token, jti=new_jti)
+        return row.user_id
+
+    async def rotate_all_master_keys(
+        self,
+        *,
+        old_master_key: bytes,
+        new_master_key: bytes,
+        new_master_key_id: str,
+    ) -> int:
+        """Re-wrap every family DEK under `new_master_key` without re-encrypting rows (Part 5.5)."""
+        res = await self._session.execute(select(FamilyKeyRow))
+        rows = list(res.scalars().all())
+        for row in rows:
+            row.wrapped_data_key = rotate_master_key(
+                row.wrapped_data_key,
+                old_master_key,
+                new_master_key,
+                family_id=row.family_id,
+            )
+            row.master_key_id = new_master_key_id
+        await self._session.flush()
+        return len(rows)
+
+
