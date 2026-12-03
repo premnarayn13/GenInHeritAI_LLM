@@ -134,3 +134,45 @@ class AuthRepository:
         return len(rows)
 
 
+class AuditRepository:
+    """Append-only hash-chained persistent audit log (Part 5.2, 15.5)."""
+
+    def __init__(self, session: AsyncSession, clock: Clock) -> None:
+        self._session = session
+        self._clock = clock
+
+    async def append(self, record: dict[str, Any]) -> AuditLogRow:
+        res = await self._session.execute(select(AuditLogRow).order_by(AuditLogRow.seq.desc()).limit(1))
+        last = res.scalar_one_or_none()
+        prev_hash = last.hash if last is not None else _AUDIT_GENESIS
+        next_seq = (last.seq + 1) if last is not None else 1
+        digest = blake2b_hex({"seq": next_seq, "prev": prev_hash, "record": record}, digest_size=16)
+        row = AuditLogRow(
+            seq=next_seq,
+            prev_hash=prev_hash,
+            hash=digest,
+            record_json=json.dumps(record, sort_keys=True),
+            created_at=self._clock.now(),
+        )
+        self._session.add(row)
+        await self._session.flush()
+        return row
+
+    async def verify_all(self) -> tuple[bool, int]:
+        """Verify entire persistent audit hash chain. Returns (ok, checked_count)."""
+        res = await self._session.execute(
+            select(AuditLogRow).order_by(AuditLogRow.seq.asc()).execution_options(populate_existing=True)
+        )
+        rows = list(res.scalars().all())
+        prev = _AUDIT_GENESIS
+        for i, row in enumerate(rows, start=1):
+            if row.seq != i or row.prev_hash != prev:
+                return False, i
+            rec = json.loads(row.record_json)
+            expected = blake2b_hex({"seq": row.seq, "prev": row.prev_hash, "record": rec}, digest_size=16)
+            if row.hash != expected:
+                return False, i
+            prev = row.hash
+        return True, len(rows)
+
+
