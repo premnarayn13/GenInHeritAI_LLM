@@ -103,3 +103,151 @@ class PloidyResult(_StrictModel):
     normalized_zygosity: str
 
 
+class HypothesisEval(_StrictModel):
+    id: str
+    status: Literal["CONFIRMED_BY_DATA", "COMPATIBLE", "STRAINED", "IMPOSSIBLE"]
+    score: float
+    posterior: float
+    falsifiers_hit: tuple[str, ...] = ()
+    escapes: tuple[str, ...] = ()
+
+
+class LatticeRequest(_StrictModel):
+    graph: PedigreeGraph
+    locus: Locus
+    variant_records: tuple[dict[str, JsonValue], ...] = ()
+    chromosome_class: ChromosomeClass
+    ploidy_by_person: dict[str, PloidyResult] = Field(default_factory=dict)
+    gene_prior_moi: tuple[str, ...] = ()
+    parentage_verified: bool = True
+
+
+class LatticeResult(_StrictModel):
+    hypotheses: tuple[HypothesisEval, ...]
+    top_hypothesis: str
+    margin: float
+    unresolved: bool
+    informative_enough: bool
+    missing_for_discrimination: tuple[str, ...] = ()
+
+
+class PeelRequest(_StrictModel):
+    graph: PedigreeGraph
+    lattice: LatticeResult
+    variant_records: tuple[dict[str, JsonValue], ...] = ()
+    target_ids: tuple[str, ...] = ()
+    age_by_person: dict[str, float] = Field(default_factory=dict)
+    cumulative_penetrance_at_age: dict[str, float] = Field(default_factory=dict)
+
+
+class PosteriorEstimate(_StrictModel):
+    person_id: str
+    exact: float
+    fraction: str | None = None
+    bin_label: str
+    basis: str
+
+
+class PeelResult(_StrictModel):
+    posteriors: tuple[PosteriorEstimate, ...]
+    obligate_carriers: tuple[str, ...] = ()
+    obligate_non_carriers: tuple[str, ...] = ()
+
+
+class CrossSpec(_StrictModel):
+    inheritance_pattern: str
+    mother_status: str
+    father_status: str
+    offspring_sex: str = "UNKNOWN"
+    age: float | None = None
+    cumulative_penetrance: float | None = None
+
+
+class MendelianOutcome(_StrictModel):
+    affected_prob: float
+    affected_fraction: str
+    carrier_prob: float
+    carrier_fraction: str
+    unaffected_carrier_prob: float
+    unaffected_carrier_fraction: str
+    notes: str = ""
+
+
+class TrioRecord(_StrictModel):
+    child_id: str
+    mother_id: str | None
+    father_id: str | None
+    child_zygosity: str
+    child_vaf: float | None = None
+    mother_state: str
+    mother_assay_covers_class: bool = True
+    mother_alt_reads: int = 0
+    father_state: str
+    father_assay_covers_class: bool = True
+    father_alt_reads: int = 0
+    parentage_verified: bool = True
+    homology_risk: bool = False
+    phenotype_consistent: bool = True
+
+
+class GateResult(_StrictModel):
+    passed: bool
+    label: str
+    gates: dict[str, bool]
+    failed_gates: tuple[str, ...] = ()
+
+
+class RecurrenceRequest(_StrictModel):
+    couple: tuple[str, str]
+    lattice: LatticeResult
+    posteriors: PeelResult
+    ploidy_class: str = "AUTOSOME"
+    inbreeding_f: float = 0.0
+    carrier_freq: float = 0.001
+
+
+class RecurrenceResult(_StrictModel):
+    point_estimate: float
+    fraction: str | None = None
+    lower_bound: float
+    upper_bound: float
+    assumptions: tuple[str, ...]
+
+
+class MinimalTestRequest(_StrictModel):
+    lattice: LatticeResult
+    unknowns: tuple[dict[str, JsonValue], ...] = ()
+    variant_class: str = "SNV"
+
+
+class MinimalTestOption(_StrictModel):
+    person_id: str
+    assay: str
+    information_gain: float
+    separates: tuple[str, ...]
+
+
+class MinimalTestResult(_StrictModel):
+    recommendations: tuple[MinimalTestOption, ...]
+
+
+class Violation(_StrictModel):
+    code: str
+    field: str
+    message: str
+
+
+class Deduction(_StrictModel):
+    verified_facts: tuple[dict[str, JsonValue], ...] = ()
+    unknowns: tuple[dict[str, JsonValue], ...] = ()
+    caveats: tuple[str, ...] = ()
+    structure: dict[str, JsonValue] = Field(default_factory=dict)
+    locus_class: str = "AUTOSOME"
+    hypotheses: tuple[dict[str, JsonValue], ...] = ()
+    posteriors: tuple[dict[str, JsonValue], ...] = ()
+    obligate_carriers: tuple[str, ...] = ()
+    mechanism_flags: tuple[str, ...] = ()
+    conclusion: dict[str, JsonValue] = Field(default_factory=dict)
+    recommended_tests: tuple[dict[str, JsonValue], ...] = ()
+
+
