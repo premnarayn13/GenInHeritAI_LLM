@@ -1,4 +1,4 @@
-﻿"""M2 Storage layer tests: scope introspection, migrations, encryption, temporal ledger, conflicts, jobs."""
+"""M2 Storage layer tests: scope introspection, migrations, encryption, temporal ledger, conflicts, jobs."""
 
 from __future__ import annotations
 
@@ -371,3 +371,12 @@ async def test_runs_conversations_audit_jobs_and_cohort(tmp_path: pathlib.Path) 
         max_size=6,
     )
 )
+def test_pooling_suppression_cannot_be_defeated_by_subtraction(counts: dict[str, int]) -> None:
+    """Property test: whenever any cell is suppressed, at least 2 cells are suppressed so totals cannot leak it."""
+    res = apply_small_cell_suppression(counts, min_k=5)
+    suppressed = [b for b in res["bins"] if b["suppressed"]]
+    if any(0 < v < 5 for v in counts.values()):
+        assert len(suppressed) >= 2
+    for b in res["bins"]:
+        if b["suppressed"]:
+            assert b["value"] == "<5"
