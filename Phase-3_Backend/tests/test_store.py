@@ -95,3 +95,93 @@ async def test_alembic_schema_ping(tmp_path: pathlib.Path) -> None:
         await mgr.dispose()
 
 
+async def test_ledger_commit_read_isolation_conflict_and_delete(tmp_path: pathlib.Path) -> None:
+    db_file = tmp_path / "store_test.db"
+    s = Settings(database_url=f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    mgr = DatabaseManager(create_engine_from_settings(s))
+    await mgr.create_schema()
+    clock = FrozenClock(datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC))
+    ids = SequentialIdProvider()
+    mk = b"m" * 32
+
+    clinician = Principal(user_id="usr_1", role="CLINICIAN", family_scopes={"fam_1": AccessLevel.ADMIN})
+    outsider = Principal(user_id="usr_2", role="CLINICIAN", family_scopes={"fam_other": AccessLevel.ADMIN})
+    scope_admin = authorize(clinician, family_id="fam_1", required_level=AccessLevel.ADMIN)
+    scope_other = authorize(outsider, family_id="fam_other", required_level=AccessLevel.READ)
+
+    try:
+        async with mgr.session() as sess:
+            auth = AuthRepository(sess, clock, ids)
+            u_row = await auth.create_user(
+                email="store_clin@example.org",
+                display_name="Store Clinician",
+                role="CLINICIAN",
+                password_hash=hash_password("long-secure-password-123"),
+            )
+            clinician_real = Principal(user_id=u_row.id, role="CLINICIAN", family_scopes={"fam_1": AccessLevel.ADMIN})
+            scope_admin = authorize(clinician_real, family_id="fam_1", required_level=AccessLevel.ADMIN)
+            repo = LedgerRepository(sess, clock, ids, mk)
+            await repo.create_family(scope_admin, label="Synthetic Alpha", is_synthetic=True)
+            v1 = await repo.commit_version(
+                scope_admin,
+                expected_parent_version=0,
+                individuals=[{"id": "ind_1", "pedigree_id": "I-1", "sex": "FEMALE", "is_proband": True}],
+                genomic_edges=[],
+                variant_records=[
+                    {
+                        "id": "var_1",
+                        "individual_id": "ind_1",
+                        "gene_symbol": "BRCA1",
+                        "locus_id": "BRCA1",
+                        "hgvs_c": "NM_007294.4:c.68_69del",
+                        "zygosity": "0/1",
+                        "epistemic_state": "VERIFIED_PRESENT",
+                        "vaf": 0.49,
+                    }
+                ],
+                phenotype_observations=[{"id": "phe_1", "individual_id": "ind_1", "hpo_id": "HP:0003002"}],
+                evidence_items=[{"id": "evi_1", "tier": "T1", "assay_type": "NGS_PANEL"}],
+            )
+            assert v1.version == 1
+            assert await repo.verify_version_hash(scope_admin, version=1) is True
+
+            # Concurrent optimistic lock mismatch returns ConflictError (409)
+            with pytest.raises(ConflictError):
+                await repo.commit_version(
+                    scope_admin,
+                    expected_parent_version=0,
+                    individuals=[],
+                    genomic_edges=[],
+                    variant_records=[],
+                    phenotype_observations=[],
+                    evidence_items=[],
+                )
+
+            # Isolation check: outsider fails to read fam_1 (forged scope cannot bypass)
+            forged = AccessLevel.READ
+            bad_scope = authorize(
+                Principal(user_id="usr_2", role="CLINICIAN", family_scopes={"fam_999": forged}),
+                family_id="fam_999",
+            )
+            with pytest.raises(ScopeError):
+                await repo.get_ledger_view(bad_scope)
+            with pytest.raises(ScopeError):
+                await repo.get_family(scope_other)
+
+            # Patient-mediated released view redacts vaf and evidence_items
+            patient_p = Principal(user_id="usr_pat", role="PATIENT_MEDIATED", family_scopes={"fam_1": AccessLevel.READ})
+            patient_scope = authorize(patient_p, family_id="fam_1")
+            pview = await repo.get_ledger_view(patient_scope, version=1)
+            assert pview["evidence_items"] == []
+            assert "vaf" not in pview["variant_records"][0]
+
+            # Legal hold blocks deletion
+            await repo.set_legal_hold(scope_admin, hold=True)
+            with pytest.raises(ConflictError):
+                await repo.delete_family(scope_admin)
+            await repo.set_legal_hold(scope_admin, hold=False)
+            await repo.delete_family(scope_admin)
+    finally:
+        await mgr.dispose()
+
+
