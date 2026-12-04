@@ -1,4 +1,4 @@
-﻿"""Typed Pydantic v2 models shared across Tier 1 (BIE), Tier 2 (Model), Knowledge, and Tier 3."""
+"""Typed Pydantic v2 models shared across Tier 1 (BIE), Tier 2 (Model), Knowledge, and Tier 3."""
 
 from __future__ import annotations
 
@@ -251,3 +251,99 @@ class Deduction(_StrictModel):
     recommended_tests: tuple[dict[str, JsonValue], ...] = ()
 
 
+class TokenRenderRequest(_StrictModel):
+    graph: PedigreeGraph
+    lattice: LatticeResult
+    posteriors: PeelResult
+    question: str
+    deidentified_ids: dict[str, str] = Field(default_factory=dict)
+
+
+class RenderedPrompt(_StrictModel):
+    tokens: str
+    side_channels: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class ModelHealth(_StrictModel):
+    healthy: bool
+    rung: str = "84M"
+    loaded_adapters: int = 0
+
+
+class AdapterHandle(_StrictModel):
+    family_id: str
+    version: int
+    handle_id: str
+    cached: bool = True
+
+
+class GenerateRequest(_StrictModel):
+    prompt_tokens: str
+    side_channels: dict[str, JsonValue] = Field(default_factory=dict)
+    forbidden_tokens: tuple[str, ...] = ()
+    adapter_handle: str | None = None
+    max_tokens: int = 512
+
+
+class Draft(_StrictModel):
+    deduction: Deduction
+    verdict_logits: tuple[float, ...] = ()
+    raw_text: str = ""
+    forbidden_token_violations: tuple[str, ...] = ()
+
+
+class RepairRequest(_StrictModel):
+    draft: Draft
+    violations: tuple[Violation, ...]
+    deterministic_overrides: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class AnonymousPayload(_StrictModel):
+    intent: str
+    role: str
+    headline_hint: str
+    claims: tuple[dict[str, JsonValue], ...] = ()
+    hypotheses: tuple[dict[str, JsonValue], ...] = ()
+    unknowns: tuple[dict[str, JsonValue], ...] = ()
+    caveats: tuple[str, ...] = ()
+    numbers: tuple[str, ...] = ()
+
+
+class GeneMoi(_StrictModel):
+    symbol: str
+    moi_priors: tuple[str, ...]
+    validity: str = "DEFINITIVE"
+    is_imprinted: bool = False
+    is_repeat_gene: bool = False
+    repeat_thresholds: dict[str, JsonValue] = Field(default_factory=dict)
+    homology_risk: bool = False
+    homology_partner: str | None = None
+
+
+class ClinVarSummary(_StrictModel):
+    variant_key: str
+    classification: str
+    review_stars: int = 0
+    assertions: int = 0
+
+
+class FrequencySummary(_StrictModel):
+    variant_key: str
+    af_global: float
+    af_popmax: float
+    popmax_ancestry: str = "NFE"
+
+
+class HpoTerm(_StrictModel):
+    hpo_id: str
+    label: str
+    synonyms: tuple[str, ...] = ()
+    ancestors: tuple[str, ...] = ()
+
+
+class PenetranceCurve(_StrictModel):
+    gene: str
+    disease: str
+    evidence_tier: str = "T2"
+    age_points: tuple[float, ...]
+    cumulative_penetrance: tuple[float, ...]
