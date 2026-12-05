@@ -368,3 +368,123 @@ def _evaluate_lattice_sync(req_dict: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+class MockBieClient(BieClient):
+    """Contract-faithful deterministic mock of Pillar 1 Biological Intelligence Engine."""
+
+    async def canonicalize_variant(self, raw: str, build: str = "GRCh38") -> CanonicalVariant:
+        lifted = build.upper() in ("HG19", "GRCH37") or raw.upper().startswith(("HG19:", "GRCH37:"))
+        gene_match = re.search(r"\b([A-Z0-9]{2,10})\b", raw.upper())
+        gene = gene_match.group(1) if gene_match else "UNKNOWN"
+        if gene in ("NM", "NP", "NC", "HG19", "GRCH37", "GRCH38"):
+            gene = "UNKNOWN"
+        hgvs_c_m = re.search(r"(NM_\d+\.\d+:c\.[^\s,;]+|c\.[^\s,;]+)", raw)
+        hgvs_p_m = re.search(r"(NP_\d+\.\d+:p\.[^\s,;]+|p\.[^\s,;]+)", raw)
+        hgvs_c = hgvs_c_m.group(1) if hgvs_c_m else raw.strip()
+        hgvs_p = hgvs_p_m.group(1) if hgvs_p_m else ""
+        chrom_m = re.search(r"chr([0-9XYM]+)", raw, re.I)
+        chrom = chrom_m.group(1).upper() if chrom_m else "1"
+        return CanonicalVariant(
+            gene=gene,
+            chromosome=chrom,
+            hgvs_c=hgvs_c,
+            hgvs_p=hgvs_p,
+            lifted=lifted,
+            homology_risk=gene in HOMOLOGY_RISK_GENES,
+        )
+
+    async def build_pedigree(self, ledger: dict[str, Any]) -> PedigreeGraph:
+        inds = ledger.get("individuals", [])
+        edges = ledger.get("genomic_edges", [])
+        mothers: dict[str, str] = {}
+        fathers: dict[str, str] = {}
+        for e in edges:
+            et = str(e.get("edge_type", ""))
+            if et == "NUCLEAR_MOTHER":
+                mothers[str(e["child_id"])] = str(e["parent_id"])
+            elif et == "NUCLEAR_FATHER":
+                fathers[str(e["child_id"])] = str(e["parent_id"])
+            elif et == "ASSUMED_PARENT":
+                child_id = str(e["child_id"])
+                pid = str(e["parent_id"])
+                if pid not in mothers.values():
+                    mothers.setdefault(child_id, pid)
+
+        nodes = tuple(
+            PedigreeNode(
+                id=str(i["id"]),
+                pedigree_id=str(i.get("pedigree_id", i["id"])),
+                sex=str(i.get("sex", "UNKNOWN")),
+                karyotype=str(i.get("karyotype", "46,XX")),
+                affected_status=str(i.get("affected_status", "UNKNOWN")),
+                birth_year=i.get("birth_year"),
+                death_year=i.get("death_year"),
+                is_proband=bool(i.get("is_proband", False)),
+                is_ghost=bool(i.get("is_ghost", False)),
+                twin_group_id=i.get("twin_group_id"),
+                twin_zygosity=i.get("twin_zygosity"),
+                mother_id=mothers.get(str(i["id"]), i.get("mother_id")),
+                father_id=fathers.get(str(i["id"]), i.get("father_id")),
+            )
+            for i in sorted(inds, key=lambda x: str(x["id"]))
+        )
+        return PedigreeGraph(
+            family_id=str(ledger.get("family_id", "")),
+            ledger_version=int(ledger.get("version", 0)),
+            nodes=nodes,
+            edges=tuple(edges),
+        )
+
+    async def kinship(self, graph: PedigreeGraph) -> KinshipResult:
+        raw = _solve_kinship_sync(graph.model_dump(mode="json"))
+        return KinshipResult.model_validate(raw)
+
+    async def inbreeding(self, graph: PedigreeGraph, person: str) -> InbreedingResult:
+        res = await self.kinship(graph)
+        val = res.inbreeding.get(person, 0.0)
+        frac = res.inbreeding_fractions.get(person, "0")
+        return InbreedingResult(person=person, value=val, fraction=frac)
+
+    async def chromosome_class(self, locus: Locus) -> ChromosomeClass:
+        chrom = locus.chromosome.upper().removeprefix("CHR")
+        if chrom in ("MT", "M"):
+            return ChromosomeClass(
+                locus_class="MITOCHONDRIAL",
+                allowed_mois=("MT", "DE_NOVO"),
+                excluded_mois=("AD", "AR", "XLR", "XLD", "YL"),
+            )
+        if chrom == "X":
+            if locus.is_par:
+                return ChromosomeClass(
+                    locus_class="PAR",
+                    allowed_mois=("AD", "AR", "DE_NOVO", "MOSAIC"),
+                    excluded_mois=("XLR", "XLD", "YL", "MT"),
+                )
+            return ChromosomeClass(
+                locus_class="X_NON_PAR",
+                allowed_mois=("XLR", "XLD", "DE_NOVO", "MOSAIC"),
+                excluded_mois=("AD", "AR", "YL", "MT"),
+            )
+        if chrom == "Y":
+            if locus.is_par:
+                return ChromosomeClass(
+                    locus_class="PAR",
+                    allowed_mois=("AD", "AR", "DE_NOVO"),
+                    excluded_mois=("XLR", "XLD", "YL", "MT"),
+                )
+            return ChromosomeClass(
+                locus_class="Y_NON_PAR",
+                allowed_mois=("YL", "DE_NOVO"),
+                excluded_mois=("AD", "AR", "XLR", "XLD", "MT"),
+            )
+        if locus.is_imprinted:
+            return ChromosomeClass(
+                locus_class="AUTOSOME_IMPRINTED",
+                allowed_mois=("IMPRINTING_PARENT_OF_ORIGIN", "UPD", "AD", "DE_NOVO"),
+                excluded_mois=("XLR", "XLD", "YL", "MT"),
+            )
+        return ChromosomeClass(
+            locus_class="AUTOSOME",
+            allowed_mois=("AD", "AR", "DE_NOVO", "MOSAIC", "DIGENIC"),
+            excluded_mois=("XLR", "XLD", "YL", "MT"),
+        )
+
