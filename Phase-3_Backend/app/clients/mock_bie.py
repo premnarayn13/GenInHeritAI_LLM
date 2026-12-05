@@ -488,3 +488,166 @@ class MockBieClient(BieClient):
             excluded_mois=("XLR", "XLD", "YL", "MT"),
         )
 
+    async def ploidy(self, person: PersonRef, locus: Locus, karyotype: str) -> PloidyResult:
+        cc = await self.chromosome_class(locus)
+        kt = karyotype.upper().replace(" ", "")
+        if cc.locus_class == "MITOCHONDRIAL":
+            return PloidyResult(
+                person_id=person.individual_id,
+                locus_class=cc.locus_class,
+                copy_number=100,
+                genotype_vocabulary=("heteroplasmy_0_100",),
+                normalized_zygosity="heteroplasmic",
+            )
+        if cc.locus_class == "X_NON_PAR":
+            copies = 2 if ("XX" in kt or kt == "46,XX" or kt == "47,XXY") else 1
+            vocab = ("0/0", "0/1", "1/1") if copies == 2 else ("hemizygous_0", "hemizygous_1")
+            norm = "0/1" if copies == 2 else "hemizygous"
+            return PloidyResult(
+                person_id=person.individual_id,
+                locus_class=cc.locus_class,
+                copy_number=copies,
+                genotype_vocabulary=vocab,
+                normalized_zygosity=norm,
+            )
+        if cc.locus_class == "Y_NON_PAR":
+            if "YY" in kt:
+                copies = 2
+            elif "Y" in kt:
+                copies = 1
+            else:
+                copies = 0
+            y_vocab: tuple[str, ...] = () if copies == 0 else ("hemizygous_0", "hemizygous_1")
+            return PloidyResult(
+                person_id=person.individual_id,
+                locus_class=cc.locus_class,
+                copy_number=copies,
+                genotype_vocabulary=y_vocab,
+                normalized_zygosity="absent_locus" if copies == 0 else "hemizygous",
+            )
+        copies = 1 if (cc.locus_class == "PAR" and kt == "45,X") else 2
+        return PloidyResult(
+            person_id=person.individual_id,
+            locus_class=cc.locus_class,
+            copy_number=copies,
+            genotype_vocabulary=("0/0", "0/1", "1/1"),
+            normalized_zygosity="0/1",
+        )
+
+    async def lattice(self, req: LatticeRequest) -> LatticeResult:
+        raw = _evaluate_lattice_sync(req.model_dump(mode="json"))
+        return LatticeResult.model_validate(raw)
+
+    async def peel(self, req: PeelRequest) -> PeelResult:
+        nodes_by_id = {n.id: n for n in req.graph.nodes if not n.is_ghost}
+        var_state: dict[str, str] = {}
+        for vr in req.variant_records:
+            pid = str(vr.get("individual_id", ""))
+            var_state[pid] = str(vr.get("epistemic_state", "STRICT_UNKNOWN"))
+
+        top = req.lattice.top_hypothesis
+        obligate_carriers: list[str] = []
+        obligate_non: list[str] = []
+        posteriors: list[PosteriorEstimate] = []
+
+        targets = req.target_ids or tuple(n.id for n in req.graph.nodes if not n.is_ghost)
+        for tid in targets:
+            node = nodes_by_id.get(tid)
+            if node is None:
+                continue
+            state = var_state.get(tid, "STRICT_UNKNOWN")
+            if state == "VERIFIED_PRESENT":
+                obligate_carriers.append(tid)
+                posteriors.append(
+                    PosteriorEstimate(
+                        person_id=tid,
+                        exact=1.0,
+                        fraction="1",
+                        bin_label="BIN_95_100",
+                        basis="verified_present",
+                    )
+                )
+                continue
+
+            prior = Fraction(1, 2)
+            basis = "first_degree_prior"
+
+            # Check parents & siblings for Section 10.2 exact reference cases
+            m_aff = bool(
+                node.mother_id
+                and node.mother_id in nodes_by_id
+                and nodes_by_id[node.mother_id].affected_status == "AFFECTED"
+            )
+            f_aff = bool(
+                node.father_id
+                and node.father_id in nodes_by_id
+                and nodes_by_id[node.father_id].affected_status == "AFFECTED"
+            )
+            sibs = [
+                n
+                for n in nodes_by_id.values()
+                if n.id != tid
+                and node.mother_id
+                and node.father_id
+                and n.mother_id == node.mother_id
+                and n.father_id == node.father_id
+            ]
+            children = [n for n in nodes_by_id.values() if n.mother_id == tid or n.father_id == tid]
+
+            if top == "AD" and node.affected_status == "AFFECTED" and children:
+                prior = Fraction(1, 1)
+                obligate_carriers.append(tid)
+                basis = "ad_affected_parent"
+            elif (
+                top.startswith("AR")
+                and node.affected_status == "UNAFFECTED"
+                and any(s.affected_status == "AFFECTED" for s in sibs)
+            ):
+                prior = Fraction(2, 3)
+                basis = "ar_unaffected_sibling_of_affected"
+            elif top == "XLR" and node.sex == "FEMALE" and f_aff and not m_aff:
+                prior = Fraction(1, 1)
+                obligate_carriers.append(tid)
+                basis = "xlr_daughter_of_affected_father"
+            elif (
+                top == "XLR"
+                and node.sex == "FEMALE"
+                and any(c.sex == "MALE" and c.affected_status == "AFFECTED" for c in children)
+            ):
+                prior = Fraction(2, 3)
+                basis = "haldane_isolated_xlr_mother"
+            elif top == "XLR" and node.sex == "MALE" and f_aff and not m_aff and node.father_id:
+                obligate_non.append(tid)
+                prior = Fraction(0, 1)
+                basis = "xlr_son_cannot_inherit_paternal_x"
+            elif m_aff or f_aff:
+                prior = Fraction(1, 2)
+                basis = "mendelian_offspring_prior"
+
+            # Section 10.3 age-dependent penetrance adjustment for unaffected relatives
+            cum_pen = req.cumulative_penetrance_at_age.get(tid)
+            if cum_pen is not None and node.affected_status == "UNAFFECTED" and 0 < float(prior) < 1:
+                pi = float(prior)
+                exact = (pi * (1.0 - cum_pen)) / (pi * (1.0 - cum_pen) + (1.0 - pi))
+                frac_str: str | None = None
+                basis = f"{basis}_age_penetrance_adjusted"
+            else:
+                exact = float(prior)
+                frac_str = _format_fraction(prior)
+
+            posteriors.append(
+                PosteriorEstimate(
+                    person_id=tid,
+                    exact=round(exact, 6),
+                    fraction=frac_str,
+                    bin_label=_posterior_bin(exact),
+                    basis=basis,
+                )
+            )
+
+        return PeelResult(
+            posteriors=tuple(posteriors),
+            obligate_carriers=tuple(sorted(set(obligate_carriers))),
+            obligate_non_carriers=tuple(sorted(set(obligate_non))),
+        )
+
