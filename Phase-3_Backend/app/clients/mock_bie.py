@@ -195,3 +195,176 @@ def _solve_kinship_sync(graph_dict: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _evaluate_lattice_sync(req_dict: dict[str, Any]) -> dict[str, Any]:
+    """Pure picklable falsification lattice evaluator."""
+    req = LatticeRequest.model_validate(req_dict)
+    nodes_by_id = {n.id: n for n in req.graph.nodes if not n.is_ghost}
+    var_by_person: dict[str, list[dict[str, Any]]] = {}
+    for vr in req.variant_records:
+        pid = str(vr.get("individual_id", ""))
+        var_by_person.setdefault(pid, []).append(dict(vr))
+
+    allowed = set(req.chromosome_class.allowed_mois)
+    eliminated: dict[str, list[str]] = {}
+    escapes_map: dict[str, list[str]] = {}
+
+    # Track verified statuses only
+    def _verified_carrier(pid: str) -> bool | None:
+        recs = var_by_person.get(pid, [])
+        if any(r.get("epistemic_state") == "VERIFIED_PRESENT" for r in recs):
+            return True
+        if any(r.get("epistemic_state") == "VERIFIED_ABSENT" for r in recs):
+            return False
+        return None  # STRICT_UNKNOWN or CONFLICTING -> never treated as ABSENT
+
+    def _zygosity(pid: str) -> str:
+        for r in var_by_person.get(pid, []):
+            if r.get("epistemic_state") == "VERIFIED_PRESENT":
+                return str(r.get("zygosity", "UNKNOWN"))
+        return "UNKNOWN"
+
+    # Hard falsifier FX1: male-to-male transmission on X non-PAR
+    if req.chromosome_class.locus_class == "X_NON_PAR":
+        for node in nodes_by_id.values():
+            if node.sex == "MALE" and node.father_id and node.father_id in nodes_by_id:
+                fnode = nodes_by_id[node.father_id]
+                c_eff = _verified_carrier(node.id) is True or node.affected_status == "AFFECTED"
+                f_eff = _verified_carrier(fnode.id) is True or fnode.affected_status == "AFFECTED"
+                if c_eff and f_eff:
+                    eliminated.setdefault("XLR", []).append("FX1")
+                    eliminated.setdefault("XLD", []).append("FX1")
+
+    # Hard falsifier FX2: verified unaffected adult hemizygous male carrying XLR variant
+    if req.chromosome_class.locus_class == "X_NON_PAR":
+        for node in nodes_by_id.values():
+            if node.sex == "MALE" and node.affected_status == "UNAFFECTED" and _verified_carrier(node.id) is True:
+                eliminated.setdefault("XLR", []).append("FX2")
+
+    # Hard falsifier FM1: verified affected father transmits mtDNA
+    if req.chromosome_class.locus_class == "MITOCHONDRIAL":
+        for node in nodes_by_id.values():
+            if node.father_id and node.father_id in nodes_by_id:
+                fnode = nodes_by_id[node.father_id]
+                if (_verified_carrier(node.id) is True or node.affected_status == "AFFECTED") and (
+                    _verified_carrier(fnode.id) is True or fnode.affected_status == "AFFECTED"
+                ):
+                    eliminated.setdefault("MT", []).append("FM1")
+
+    # Hard falsifier FA1 & FA2 on trios
+    for node in nodes_by_id.values():
+        if node.mother_id and node.father_id and node.mother_id in nodes_by_id and node.father_id in nodes_by_id:
+            c_state = _verified_carrier(node.id)
+            m_state = _verified_carrier(node.mother_id)
+            f_state = _verified_carrier(node.father_id)
+            c_zyg = _zygosity(node.id)
+            if c_state is True and m_state is False and f_state is False and req.parentage_verified:
+                eliminated.setdefault("AD", []).append("FA1")
+                eliminated.setdefault("AR_homozygous", []).append("FA1")
+                escapes_map.setdefault("DE_NOVO_AD", []).append("verified_parents_absent")
+            if c_state is True and c_zyg in ("1/1", "HOM_ALT") and (m_state is False) != (f_state is False):
+                eliminated.setdefault("AR_homozygous", []).append("FA2")
+                escapes_map.setdefault("UPD", []).append("apparent_homozygosity")
+
+    # Hard falsifier FY1: affected female at Y_NON_PAR
+    if req.chromosome_class.locus_class == "Y_NON_PAR":
+        for node in nodes_by_id.values():
+            if node.sex == "FEMALE" and (_verified_carrier(node.id) is True or node.affected_status == "AFFECTED"):
+                eliminated.setdefault("YL", []).append("FY1")
+
+    # Score surviving hypotheses
+    affected_nodes = [n for n in nodes_by_id.values() if n.affected_status == "AFFECTED"]
+    parent_child_affected = sum(
+        1
+        for n in affected_nodes
+        if (n.mother_id and n.mother_id in nodes_by_id and nodes_by_id[n.mother_id].affected_status == "AFFECTED")
+        or (n.father_id and n.father_id in nodes_by_id and nodes_by_id[n.father_id].affected_status == "AFFECTED")
+    )
+    unaffected_parents_affected_sibs = (
+        sum(
+            1
+            for n in affected_nodes
+            if n.mother_id
+            and n.father_id
+            and n.mother_id in nodes_by_id
+            and n.father_id in nodes_by_id
+            and nodes_by_id[n.mother_id].affected_status == "UNAFFECTED"
+            and nodes_by_id[n.father_id].affected_status == "UNAFFECTED"
+        )
+        >= 2
+    )
+
+    raw_scores: dict[str, float] = {}
+    statuses: dict[str, str] = {}
+    for hid in ALL_HYPOTHESIS_IDS:
+        base_class_ok = (
+            hid in allowed
+            or (hid == "AR_homozygous" and "AR" in allowed)
+            or (hid == "AR_compound_het" and "AR" in allowed)
+            or (hid == "DE_NOVO_AD" and ("AD" in allowed or "DE_NOVO" in allowed))
+            or (hid == "DE_NOVO_XL" and ("XLR" in allowed or "XLD" in allowed))
+            or (hid in ("GERMLINE_MOSAIC_PARENT", "NON_GENETIC_OR_PHENOCOPY"))
+            or (hid in ("UPD", "IMPRINTING_PARENT_OF_ORIGIN") and "AUTOSOME" in req.chromosome_class.locus_class)
+        )
+        if not base_class_ok or hid in eliminated:
+            statuses[hid] = "IMPOSSIBLE"
+            raw_scores[hid] = -1e9
+            continue
+
+        score = -2.0
+        if any(prior == hid or (prior == "AR" and hid.startswith("AR_")) for prior in req.gene_prior_moi):
+            score += 1.5
+        if hid == "AD" and parent_child_affected > 0:
+            score += 1.2
+        if hid.startswith("AR_") and unaffected_parents_affected_sibs:
+            score += 1.4
+        if hid == "DE_NOVO_AD" and "FA1" in (eliminated.get("AD") or []):
+            score += 3.0
+        if hid == "NON_GENETIC_OR_PHENOCOPY":
+            score -= 2.5
+        if escapes_map.get(hid):
+            statuses[hid] = "COMPATIBLE"
+        elif len(nodes_by_id) <= 3 and hid in ("AD", "XLR", "XLD"):
+            # Tiny pedigree ambiguity -> ties close to threshold so UNRESOLVED triggers
+            statuses[hid] = "COMPATIBLE"
+            score = -0.5
+        else:
+            statuses[hid] = "COMPATIBLE"
+        raw_scores[hid] = score
+
+    compatible_ids = [h for h in ALL_HYPOTHESIS_IDS if statuses[h] != "IMPOSSIBLE"]
+    if not compatible_ids:
+        compatible_ids = ["NON_GENETIC_OR_PHENOCOPY"]
+        statuses["NON_GENETIC_OR_PHENOCOPY"] = "STRAINED"
+        raw_scores["NON_GENETIC_OR_PHENOCOPY"] = 0.0
+
+    max_s = max(raw_scores[h] for h in compatible_ids)
+    exps = {h: math.exp(raw_scores[h] - max_s) for h in compatible_ids}
+    z = sum(exps.values()) or 1.0
+    posts = {h: (exps[h] / z if statuses[h] != "IMPOSSIBLE" else 0.0) for h in ALL_HYPOTHESIS_IDS}
+
+    evals_raw: list[dict[str, Any]] = [
+        {
+            "id": h,
+            "status": statuses[h],
+            "score": round(raw_scores[h], 4),
+            "posterior": round(posts[h], 6),
+            "falsifiers_hit": tuple(sorted(set(eliminated.get(h, [])))),
+            "escapes": tuple(sorted(set(escapes_map.get(h, [])))),
+        }
+        for h in ALL_HYPOTHESIS_IDS
+    ]
+    evals = tuple(sorted(evals_raw, key=lambda x: (-float(x["posterior"]), str(x["id"]))))
+    sorted_posts = sorted((float(e["posterior"]) for e in evals), reverse=True)
+    margin = sorted_posts[0] - (sorted_posts[1] if len(sorted_posts) > 1 else 0.0)
+    informative = len(nodes_by_id) > 3
+    missing = () if informative else ("parental_genotypes_or_extended_relatives",)
+    return {
+        "hypotheses": evals,
+        "top_hypothesis": str(evals[0]["id"]),
+        "margin": round(margin, 6),
+        "unresolved": margin < 0.20 or not informative,
+        "informative_enough": informative,
+        "missing_for_discrimination": missing,
+    }
+
+
