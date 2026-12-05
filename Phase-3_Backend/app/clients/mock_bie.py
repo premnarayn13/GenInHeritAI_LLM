@@ -1,4 +1,4 @@
-﻿"""Contract-faithful deterministic Mock BIE (Tier 1) implementing Pillar 1 algorithms.
+"""Contract-faithful deterministic Mock BIE (Tier 1) implementing Pillar 1 algorithms.
 
 Implements:
 - Real Wright/Malecot tabular kinship algorithm with exact Fractions (Section 7.2-7.3)
@@ -801,3 +801,43 @@ class MockBieClient(BieClient):
         opts.sort(key=lambda o: -o.information_gain)
         return MinimalTestResult(recommendations=tuple(opts[:3]))
 
+    async def validate_output(self, deduction: Deduction, ledger: dict[str, Any]) -> list[Violation]:
+        violations: list[Violation] = []
+        unknown_people: set[str] = set()
+        for vr in ledger.get("variant_records", []):
+            if vr.get("epistemic_state") == "STRICT_UNKNOWN":
+                unknown_people.add(str(vr.get("individual_id", "")))
+
+        for fact in deduction.verified_facts:
+            person = str(fact.get("person", fact.get("individual_id", "")))
+            state = str(fact.get("state", fact.get("epistemic_state", "")))
+            if person in unknown_people and state == "VERIFIED_ABSENT":
+                violations.append(
+                    Violation(
+                        code="E_EPISTEMIC_UNKNOWN_AS_ABSENT",
+                        field=f"verified_facts.{person}",
+                        message=f"{person} is STRICT_UNKNOWN in ledger and cannot be VERIFIED_ABSENT",
+                    )
+                )
+
+        raw_verdict = str(deduction.conclusion.get("verdict", ""))
+        if "UNKNOWN_TREATED_AS_ABSENT" in raw_verdict:
+            violations.append(
+                Violation(
+                    code="E_EPISTEMIC_UNKNOWN_AS_ABSENT",
+                    field="conclusion.verdict",
+                    message="Model treated STRICT_UNKNOWN as absent",
+                )
+            )
+        return violations
+
+    async def render_tokens(self, req: TokenRenderRequest) -> RenderedPrompt:
+        h_toks = " ".join(f"[H:{h.id}:{h.status}]" for h in req.lattice.hypotheses[:4])
+        p_toks = " ".join(
+            f"[{req.deidentified_ids.get(p.person_id, p.person_id)}:{p.bin_label}]" for p in req.posteriors.posteriors
+        )
+        tokens = f"{h_toks} {p_toks}".strip()
+        return RenderedPrompt(
+            tokens=tokens,
+            side_channels={"top_hypothesis": req.lattice.top_hypothesis, "margin": req.lattice.margin},
+        )
