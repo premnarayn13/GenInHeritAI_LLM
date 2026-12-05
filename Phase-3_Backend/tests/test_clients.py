@@ -140,3 +140,125 @@ async def test_kinship_symmetry_and_bounds_property(n_extra: int) -> None:
             assert 0.0 <= res.matrix[a][b] <= 1.0
 
 
+async def test_bie_ploidy_mendelian_lattice_peeling_and_gates() -> None:
+    bie = MockBieClient()
+
+    # Ploidy on X non-PAR: male is hemizygous
+    x_locus = Locus(gene="DMD", chromosome="X", is_par=False)
+    male_ploidy = await bie.ploidy(PersonRef(individual_id="II-1", pedigree_id="II-1", sex="MALE"), x_locus, "46,XY")
+    assert male_ploidy.copy_number == 1 and male_ploidy.normalized_zygosity == "hemizygous"
+
+    # Mendelian outcomes (Pillar 1 Section 8.1)
+    ar_out = await bie.mendelian(CrossSpec(inheritance_pattern="AR", mother_status="carrier", father_status="carrier"))
+    assert ar_out.affected_fraction == "1/4" and ar_out.unaffected_carrier_fraction == "2/3"
+    xlr_out = await bie.mendelian(
+        CrossSpec(
+            inheritance_pattern="XLR", mother_status="unaffected", father_status="affected", offspring_sex="FEMALE"
+        )
+    )
+    assert xlr_out.carrier_fraction == "1"
+
+    # Lattice falsifier FX1 (male-to-male on X_NON_PAR -> XLR/XLD IMPOSSIBLE)
+    xl_nodes = (
+        PedigreeNode(id="dad", pedigree_id="I-1", sex="MALE", affected_status="AFFECTED"),
+        PedigreeNode(id="mom", pedigree_id="I-2", sex="FEMALE", affected_status="UNAFFECTED"),
+        PedigreeNode(
+            id="son", pedigree_id="II-1", sex="MALE", affected_status="AFFECTED", mother_id="mom", father_id="dad"
+        ),
+        PedigreeNode(
+            id="dau", pedigree_id="II-2", sex="FEMALE", affected_status="UNAFFECTED", mother_id="mom", father_id="dad"
+        ),
+    )
+    x_cc = await bie.chromosome_class(x_locus)
+    lat = await bie.lattice(
+        LatticeRequest(
+            graph=PedigreeGraph(family_id="fam_xl", ledger_version=1, nodes=xl_nodes),
+            locus=x_locus,
+            chromosome_class=x_cc,
+        )
+    )
+    by_id = {h.id: h for h in lat.hypotheses}
+    assert by_id["XLR"].status == "IMPOSSIBLE" and "FX1" in by_id["XLR"].falsifiers_hit
+
+    # Tiny 2-person pedigree returns UNRESOLVED (Error Type 1 closure)
+    tiny_nodes = (
+        PedigreeNode(id="mom", pedigree_id="I-1", sex="FEMALE", affected_status="AFFECTED"),
+        PedigreeNode(id="son", pedigree_id="II-1", sex="MALE", affected_status="AFFECTED", mother_id="mom"),
+    )
+    auto_cc = await bie.chromosome_class(Locus(gene="LMNA", chromosome="1"))
+    lat_tiny = await bie.lattice(
+        LatticeRequest(
+            graph=PedigreeGraph(family_id="fam_tiny", ledger_version=1, nodes=tiny_nodes),
+            locus=Locus(gene="LMNA", chromosome="1"),
+            chromosome_class=auto_cc,
+        )
+    )
+    assert lat_tiny.unresolved is True
+
+    # Age-conditioned peeling worked example (Section 10.3: pi=0.5, P(a)=0.6 -> 0.285714)
+    ad_nodes = (
+        PedigreeNode(id="dad", pedigree_id="I-1", sex="MALE", affected_status="AFFECTED"),
+        PedigreeNode(id="mom", pedigree_id="I-2", sex="FEMALE", affected_status="UNAFFECTED"),
+        PedigreeNode(
+            id="child", pedigree_id="II-1", sex="FEMALE", affected_status="UNAFFECTED", mother_id="mom", father_id="dad"
+        ),
+        PedigreeNode(
+            id="sib", pedigree_id="II-2", sex="MALE", affected_status="AFFECTED", mother_id="mom", father_id="dad"
+        ),
+    )
+    ad_graph = PedigreeGraph(family_id="fam_ad", ledger_version=1, nodes=ad_nodes)
+    ad_lat = await bie.lattice(
+        LatticeRequest(
+            graph=ad_graph, locus=Locus(gene="BRCA1", chromosome="17"), chromosome_class=auto_cc, gene_prior_moi=("AD",)
+        )
+    )
+    peel = await bie.peel(
+        PeelRequest(
+            graph=ad_graph,
+            lattice=ad_lat,
+            target_ids=("child",),
+            cumulative_penetrance_at_age={"child": 0.6},
+        )
+    )
+    assert peel.posteriors[0].exact == pytest.approx(0.285714, abs=1e-4)
+
+    # De novo gates G1-G5
+    pass_trio = TrioRecord(
+        child_id="II-1",
+        mother_id="I-2",
+        father_id="I-1",
+        child_zygosity="0/1",
+        mother_state="VERIFIED_ABSENT",
+        father_state="VERIFIED_ABSENT",
+        parentage_verified=True,
+    )
+    assert (await bie.de_novo_gates(pass_trio)).passed is True
+    hom_fail = TrioRecord(
+        child_id="II-1",
+        mother_id="I-2",
+        father_id="I-1",
+        child_zygosity="0/1",
+        mother_state="VERIFIED_ABSENT",
+        father_state="VERIFIED_ABSENT",
+        homology_risk=True,
+    )
+    assert "G4" in (await bie.de_novo_gates(hom_fail)).failed_gates
+
+    # Validate_output catches STRICT_UNKNOWN treated as VERIFIED_ABSENT
+    violations = await bie.validate_output(
+        Deduction(verified_facts=({"person": "mother", "state": "VERIFIED_ABSENT"},)),
+        {"variant_records": [{"individual_id": "mother", "epistemic_state": "STRICT_UNKNOWN"}]},
+    )
+    assert violations and violations[0].code == "E_EPISTEMIC_UNKNOWN_AS_ABSENT"
+
+
+async def test_inprocess_bie_pool_and_shutdown() -> None:
+    bie = InProcessBieClient(max_workers=1)
+    try:
+        res = await bie.kinship(_first_cousin_offspring_graph())
+        assert res.inbreeding_fractions["child"] == "1/16"
+    finally:
+        bie.shutdown()
+
+
+@respx.mock
