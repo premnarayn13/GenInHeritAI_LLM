@@ -745,3 +745,59 @@ class MockBieClient(BieClient):
             label = "APPARENT_DE_NOVO_UNCONFIRMED"
         return GateResult(passed=passed, label=label, gates=gates, failed_gates=failed)
 
+    async def recurrence(self, req: RecurrenceRequest) -> RecurrenceResult:
+        top = req.lattice.top_hypothesis
+        f = req.inbreeding_f
+        q = req.carrier_freq
+        assumptions: tuple[str, ...]
+        if top == "AD":
+            pt, frac = 0.5, "1/2"
+            lo, hi = 0.35, 0.50
+            assumptions = ("Full penetrance upper bound", "Age-dependent reduced penetrance lower bound")
+        elif top.startswith("AR"):
+            pt, frac = 0.25, "1/4"
+            p_hom_prior = f * q + (1.0 - f) * (q**2)
+            lo, hi = min(0.25, p_hom_prior), 0.25
+            assumptions = ("Both parents obligate or verified carriers", f"Inbreeding F={f:.4f}")
+        elif top == "DE_NOVO_AD":
+            pt, frac = 0.01, "1/100"
+            lo, hi = 0.005, 0.02
+            assumptions = ("Parental germline mosaicism empirical recurrence prior (~1%)",)
+        elif top == "MT":
+            pt, frac = 0.5, None
+            lo, hi = 0.10, 0.90
+            assumptions = (
+                "All offspring inherit maternal mtDNA; clinical penetrance varies with bottleneck heteroplasmy",
+            )
+        else:
+            pt, frac = 0.25, None
+            lo, hi = 0.01, 0.50
+            assumptions = ("Unresolved MOI bounds across compatible hypotheses",)
+
+        return RecurrenceResult(
+            point_estimate=pt,
+            fraction=frac,
+            lower_bound=lo,
+            upper_bound=hi,
+            assumptions=assumptions,
+        )
+
+    async def minimal_test(self, req: MinimalTestRequest) -> MinimalTestResult:
+        opts: list[MinimalTestOption] = []
+        top2 = tuple(h.id for h in req.lattice.hypotheses[:2])
+        for u in req.unknowns:
+            pid = str(u.get("person", u.get("individual_id", "unknown")))
+            subtype = str(u.get("subtype", "UNTESTED_LIVING"))
+            assay = "MLPA_OR_LONG_READ" if subtype == "NONINFORMATIVE_ASSAY" else "TARGETED_SANGER_OR_NGS"
+            gain = 0.90 if pid.lower().startswith("m") or "mother" in str(u).lower() else 0.70
+            opts.append(
+                MinimalTestOption(
+                    person_id=pid,
+                    assay=assay,
+                    information_gain=gain,
+                    separates=top2,
+                )
+            )
+        opts.sort(key=lambda o: -o.information_gain)
+        return MinimalTestResult(recommendations=tuple(opts[:3]))
+
