@@ -651,3 +651,97 @@ class MockBieClient(BieClient):
             obligate_non_carriers=tuple(sorted(set(obligate_non))),
         )
 
+    async def mendelian(self, cross: CrossSpec) -> MendelianOutcome:
+        pat = cross.inheritance_pattern.upper()
+        m = cross.mother_status.lower()
+        f = cross.father_status.lower()
+
+        if pat == "AD":
+            if "hom" in m or "hom" in f:
+                aff, car, uc = Fraction(1), Fraction(1), Fraction(0)
+            elif "het" in m or "affected" in m or "het" in f or "affected" in f:
+                aff, car, uc = Fraction(1, 2), Fraction(1, 2), Fraction(0)
+            else:
+                aff, car, uc = Fraction(0), Fraction(0), Fraction(0)
+        elif pat in ("AR", "AR_HOMOZYGOUS", "AR_COMPOUND_HET"):
+            if "affected" in m and "affected" in f:
+                aff, car, uc = Fraction(1), Fraction(1), Fraction(0)
+            elif ("affected" in m and "carrier" in f) or ("affected" in f and "carrier" in m):
+                aff, car, uc = Fraction(1, 2), Fraction(1, 2), Fraction(1)
+            elif "carrier" in m and "carrier" in f:
+                aff, car, uc = Fraction(1, 4), Fraction(1, 2), Fraction(2, 3)
+            elif "affected" in m or "affected" in f:
+                aff, car, uc = Fraction(0), Fraction(1), Fraction(1)
+            else:
+                aff, car, uc = Fraction(0), Fraction(0), Fraction(0)
+        elif pat == "XLR":
+            if "affected" in f:
+                if cross.offspring_sex == "FEMALE":
+                    aff, car, uc = Fraction(0), Fraction(1), Fraction(1)
+                else:
+                    aff, car, uc = Fraction(0), Fraction(0), Fraction(0)
+            elif "carrier" in m:
+                if cross.offspring_sex == "MALE":
+                    aff, car, uc = Fraction(1, 2), Fraction(0), Fraction(0)
+                else:
+                    aff, car, uc = Fraction(0), Fraction(1, 2), Fraction(1, 2)
+            else:
+                aff, car, uc = Fraction(0), Fraction(0), Fraction(0)
+        elif pat == "XLD":
+            if "affected" in f:
+                aff = Fraction(1) if cross.offspring_sex == "FEMALE" else Fraction(0)
+                car, uc = aff, Fraction(0)
+            elif "affected" in m or "het" in m:
+                aff, car, uc = Fraction(1, 2), Fraction(1, 2), Fraction(0)
+            else:
+                aff, car, uc = Fraction(0), Fraction(0), Fraction(0)
+        elif pat == "YL":
+            aff = Fraction(1) if ("affected" in f and cross.offspring_sex == "MALE") else Fraction(0)
+            car, uc = aff, Fraction(0)
+        elif pat == "MT":
+            if "carrier" in m or "affected" in m:
+                return MendelianOutcome(
+                    affected_prob=1.0,
+                    affected_fraction="1",
+                    carrier_prob=1.0,
+                    carrier_fraction="1",
+                    unaffected_carrier_prob=1.0,
+                    unaffected_carrier_fraction="1",
+                    notes="All children inherit maternal mtDNA; clinical expression depends on heteroplasmy.",
+                )
+            aff, car, uc = Fraction(0), Fraction(0), Fraction(0)
+        else:
+            aff, car, uc = Fraction(0), Fraction(0), Fraction(0)
+
+        return MendelianOutcome(
+            affected_prob=float(aff),
+            affected_fraction=_format_fraction(aff),
+            carrier_prob=float(car),
+            carrier_fraction=_format_fraction(car),
+            unaffected_carrier_prob=float(uc),
+            unaffected_carrier_fraction=_format_fraction(uc),
+        )
+
+    async def de_novo_gates(self, trio: TrioRecord) -> GateResult:
+        g1 = trio.parentage_verified
+        g2 = (
+            trio.mother_state == "VERIFIED_ABSENT"
+            and trio.father_state == "VERIFIED_ABSENT"
+            and trio.mother_assay_covers_class
+            and trio.father_assay_covers_class
+        )
+        g3 = trio.mother_alt_reads == 0 and trio.father_alt_reads == 0
+        g4 = not trio.homology_risk
+        g5 = (trio.child_vaf is None or trio.child_vaf >= 0.35) and trio.phenotype_consistent
+
+        gates = {"G1": g1, "G2": g2, "G3": g3, "G4": g4, "G5": g5}
+        failed = tuple(k for k, ok in gates.items() if not ok)
+        passed = len(failed) == 0
+        if not g1:
+            label = "PARENTAGE_CHECK_REQUIRED"
+        elif passed:
+            label = "CONFIRMED_DE_NOVO"
+        else:
+            label = "APPARENT_DE_NOVO_UNCONFIRMED"
+        return GateResult(passed=passed, label=label, gates=gates, failed_gates=failed)
+
