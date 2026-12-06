@@ -1,4 +1,4 @@
-﻿"""M3 Client tests: Pillar 1 reference tables, Hypothesis kinship, HTTP clients, pool teardown, SHA-256."""
+"""M3 Client tests: Pillar 1 reference tables, Hypothesis kinship, HTTP clients, pool teardown, SHA-256."""
 
 from __future__ import annotations
 
@@ -324,3 +324,33 @@ async def test_http_model_and_narrator_clients_and_circuit_breakers() -> None:
     )
 
 
+def test_file_knowledge_client_checksum_verification(tmp_path: pathlib.Path) -> None:
+    db_file = tmp_path / "k.sqlite"
+    conn = sqlite3.connect(db_file)
+    conn.execute(
+        "CREATE TABLE genes (symbol TEXT, moi_priors TEXT, validity TEXT, "
+        "is_imprinted INT, is_repeat_gene INT, homology_risk INT)"
+    )
+    conn.execute("INSERT INTO genes VALUES ('BRCA1', '[\"AD\"]', 'DEFINITIVE', 0, 0, 0)")
+    conn.execute("CREATE TABLE clinvar (variant_key TEXT, classification TEXT, review_stars INT, assertions INT)")
+    conn.execute("CREATE TABLE gnomad (variant_key TEXT, af_global REAL, af_popmax REAL, popmax_ancestry TEXT)")
+    conn.commit()
+    conn.close()
+
+    digest = hashlib.sha256(db_file.read_bytes()).hexdigest()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps({"snapshot_id": "test-snap-1", "sqlite_file": "k.sqlite", "sha256": digest}),
+        encoding="utf-8",
+    )
+    kc = FileKnowledgeClient(manifest)
+    assert kc.snapshot_id == "test-snap-1"
+    gm = kc.gene_moi("BRCA1")
+    assert gm is not None and gm.moi_priors == ("AD",)
+
+    manifest.write_text(
+        json.dumps({"snapshot_id": "bad", "sqlite_file": "k.sqlite", "sha256": "0" * 64}),
+        encoding="utf-8",
+    )
+    with pytest.raises(AppError, match="SHA-256"):
+        FileKnowledgeClient(manifest)
