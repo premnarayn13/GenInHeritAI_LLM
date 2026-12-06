@@ -262,3 +262,65 @@ async def test_inprocess_bie_pool_and_shutdown() -> None:
 
 
 @respx.mock
+async def test_http_model_and_narrator_clients_and_circuit_breakers() -> None:
+    from app.clients.mock_model import HttpModelClient
+    from app.clients.mock_narrator import HttpNarratorClient
+
+    respx.get("http://model.local/health").mock(
+        return_value=httpx.Response(200, json={"healthy": True, "rung": "84M", "loaded_adapters": 0})
+    )
+    respx.post("http://model.local/generate").mock(return_value=httpx.Response(500))
+
+    mc = HttpModelClient("http://model.local")
+    try:
+        h = await mc.health()
+        assert h.healthy is True
+        req = GenerateRequest(prompt_tokens="[H:AD:COMPATIBLE]")
+        for _ in range(5):
+            with pytest.raises(AppError) as exc:
+                await mc.generate_structured(req)
+            assert exc.value.code == ErrorCode.E_TIER2
+        assert mc.breaker.state == BreakerState.OPEN
+    finally:
+        await mc.aclose()
+
+    # SSRF validation blocks non-allowlisted host
+    with pytest.raises(ValidationError):
+        HttpNarratorClient(
+            base_url="https://untrusted.example/v1",
+            model="m",
+            api_key="k",
+            allowed_hosts=("api.groq.com",),
+        )
+
+    respx.post("https://api.groq.com/openai/v1/chat/completions").mock(
+        return_value=httpx.Response(429, json={"error": "rate limit"})
+    )
+    nc = HttpNarratorClient(
+        base_url="https://api.groq.com/openai/v1",
+        model="llama",
+        api_key="k",
+        allowed_hosts=("api.groq.com",),
+    )
+    try:
+        with pytest.raises(AppError) as err:
+            await nc.narrate(AnonymousPayload(intent="T03", role="CLINICIAN", headline_hint="Test"), "CLINICIAN")
+        assert err.value.code == ErrorCode.E_LLM
+    finally:
+        await nc.aclose()
+
+    # Mock fault injection switches
+    mm = MockModelClient(inject_unknown_as_absent=True)
+    draft = await mm.generate_structured(GenerateRequest(prompt_tokens="x", side_channels={"top_hypothesis": "AD"}))
+    assert draft.deduction.conclusion["verdict"] == "UNKNOWN_TREATED_AS_ABSENT"
+    repaired = await mm.repair(
+        RepairRequest(draft=draft, violations=(), deterministic_overrides={"verdict": "UNRESOLVED"})
+    )
+    assert repaired.deduction.conclusion["verdict"] == "UNRESOLVED"
+
+    mn = MockNarratorClient(inject_banned_phrase=True)
+    assert "definitely" in await mn.narrate(
+        AnonymousPayload(intent="T01", role="CLINICIAN", headline_hint="h"), "CLINICIAN"
+    )
+
+
