@@ -115,3 +115,66 @@ class FhirBundle(BaseModel):
     entry: list[FhirBundleEntry] = Field(default_factory=list)
 
 
+def _neutralize_csv(value: Any) -> str:
+    text = str(value) if value is not None else ""
+    if text and text.lstrip().startswith(_FORMULA_PREFIXES) and not _SIGNED_NUMBER_RE.match(text.strip()):
+        return f"'{text}"
+    return text
+
+
+def export_answer_json(answer_bundle: dict[str, Any]) -> bytes:
+    """Serialize role-filtered AnswerBundle embedding disclaimer and ledger version."""
+    payload: dict[str, Any] = {
+        **answer_bundle,
+        "ledger_version": int(answer_bundle.get("ledger_version", 0)),
+        "disclaimer": str(answer_bundle.get("disclaimer") or DECISION_SUPPORT_DISCLAIMER),
+    }
+    return json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
+
+
+def export_answer_csv(answer_bundle: dict[str, Any]) -> bytes:
+    """Export tabular items and visuals cleanly with spreadsheet formula injection guards."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    ledger_ver = int(answer_bundle.get("ledger_version", 0))
+    disclaimer = str(answer_bundle.get("disclaimer") or DECISION_SUPPORT_DISCLAIMER)
+
+    writer.writerow(["section", "id", "label", "epistemic_state", "value", "provenance"])
+    for item_group, status_default in (
+        ("verified", "VERIFIED_PRESENT"),
+        ("inferred", "INFERRED"),
+        ("unknown", "STRICT_UNKNOWN"),
+    ):
+        for idx, item in enumerate(answer_bundle.get(item_group, [])):
+            if isinstance(item, dict):
+                writer.writerow(
+                    [
+                        item_group,
+                        _neutralize_csv(item.get("id", f"{item_group}_{idx}")),
+                        _neutralize_csv(item.get("label") or item.get("summary") or item_group),
+                        _neutralize_csv(item.get("epistemic_state", status_default)),
+                        _neutralize_csv(item.get("value") or item.get("detail") or ""),
+                        _neutralize_csv(",".join(str(x) for x in item.get("evidence_ids", []))),
+                    ]
+                )
+            else:
+                writer.writerow([item_group, f"{item_group}_{idx}", _neutralize_csv(item), status_default, "", ""])
+
+    for hyp in answer_bundle.get("hypotheses", []):
+        if isinstance(hyp, dict):
+            writer.writerow(
+                [
+                    "hypothesis",
+                    _neutralize_csv(hyp.get("id", "")),
+                    _neutralize_csv(hyp.get("name") or hyp.get("id", "")),
+                    _neutralize_csv(hyp.get("status", "")),
+                    _neutralize_csv(hyp.get("posterior", "")),
+                    "F050",
+                ]
+            )
+
+    writer.writerow(["metadata", "ledger_version", "Ledger Version", "INFO", str(ledger_ver), ""])
+    writer.writerow(["metadata", "disclaimer", "Intended Use Disclaimer", "INFO", _neutralize_csv(disclaimer), ""])
+    return buf.getvalue().encode("utf-8")
+
+
