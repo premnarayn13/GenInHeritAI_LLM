@@ -255,3 +255,92 @@ def validate_r6_ploidy_zygosity(
     return issues
 
 
+def validate_r7_edge_types(genomic_edges: list[dict[str, Any]]) -> list[IngestionIssue]:
+    issues: list[IngestionIssue] = []
+    allowed = VALID_BIOLOGICAL_EDGES | NON_GENOMIC_EDGES
+    for idx, edge in enumerate(genomic_edges):
+        if str(edge.get("edge_type", "")) not in allowed:
+            issues.append(
+                IngestionIssue(
+                    code="E_ING_R7_EDGE_TYPE",
+                    path=f"genomic_edges[{idx}].edge_type",
+                    message="Unsupported pedigree edge type",
+                )
+            )
+    return issues
+
+
+def validate_r8_provenance(
+    evidence_items: list[dict[str, Any]],
+    variant_records: list[dict[str, Any]],
+) -> list[IngestionIssue]:
+    issues: list[IngestionIssue] = []
+    ev_by_id = {str(e["id"]): e for e in evidence_items if "id" in e}
+    for idx, vr in enumerate(variant_records):
+        if vr.get("epistemic_state") in ("VERIFIED_PRESENT", "VERIFIED_ABSENT"):
+            ev_id = vr.get("evidence_id")
+            ev = ev_by_id.get(str(ev_id)) if ev_id else None
+            if ev is None or not ev.get("lab_id") or not ev.get("assay_type"):
+                issues.append(
+                    IngestionIssue(
+                        code="E_ING_R8_MISSING_PROVENANCE",
+                        path=f"variant_records[{idx}].evidence_id",
+                        message="Tier-1 verified record requires linked evidence with lab_id and assay_type",
+                    )
+                )
+    return issues
+
+
+def validate_r9_twins(individuals: list[dict[str, Any]]) -> list[IngestionIssue]:
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for ind in individuals:
+        tg = ind.get("twin_group_id")
+        if tg:
+            groups.setdefault(str(tg), []).append(ind)
+    issues: list[IngestionIssue] = []
+    for tg, members in sorted(groups.items()):
+        if len(members) < 2:
+            issues.append(
+                IngestionIssue(
+                    code="E_ING_R9_TWIN_SINGLETON",
+                    path=f"twin_group.{tg}",
+                    message="Twin group must reference at least two individuals",
+                )
+            )
+            continue
+        is_mz = any(str(m.get("twin_zygosity", "")).upper() == "MZ" for m in members)
+        sexes = {str(m.get("sex", "UNKNOWN")) for m in members} - {"UNKNOWN"}
+        if is_mz and len(sexes) > 1:
+            issues.append(
+                IngestionIssue(
+                    code="E_ING_R9_MZ_SEX_DISCORDANCE",
+                    path=f"twin_group.{tg}",
+                    message="Monozygotic twins cannot have discordant biological sex",
+                )
+            )
+    return issues
+
+
+def apply_epistemic_tagging(
+    variant_records: list[dict[str, Any]],
+    phenotype_observations: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Ensure every record carries explicit four-state epistemic tags and tier provenance."""
+    tagged_vars: list[dict[str, Any]] = []
+    for vr in variant_records:
+        copy = dict(vr)
+        state = str(copy.get("epistemic_state") or "STRICT_UNKNOWN")
+        copy["epistemic_state"] = state
+        if state == "STRICT_UNKNOWN" and not copy.get("unknown_subtype"):
+            copy["unknown_subtype"] = "NOT_TESTED"
+        copy.setdefault("tier", "T1" if state in ("VERIFIED_PRESENT", "VERIFIED_ABSENT") else "T3")
+        tagged_vars.append(copy)
+
+    tagged_phenos: list[dict[str, Any]] = []
+    for ph in phenotype_observations:
+        copy = dict(ph)
+        copy["epistemic_state"] = str(copy.get("epistemic_state") or "STRICT_UNKNOWN")
+        tagged_phenos.append(copy)
+    return tagged_vars, tagged_phenos
+
+
