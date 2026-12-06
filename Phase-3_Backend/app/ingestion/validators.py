@@ -1,4 +1,4 @@
-﻿"""Integrity rules R1-R9, epistemic tagging, MVC gate, conflict detection, and ledger diff.
+"""Integrity rules R1-R9, epistemic tagging, MVC gate, conflict detection, and ledger diff.
 
 Target: 100% line coverage (Part 1.3). Error messages never echo raw patient/variant values.
 """
@@ -344,3 +344,111 @@ def apply_epistemic_tagging(
     return tagged_vars, tagged_phenos
 
 
+def evaluate_mvc_gate(
+    individuals: list[dict[str, Any]],
+    evidence_items: list[dict[str, Any]],
+    variant_records: list[dict[str, Any]],
+    policy: MvcPolicy,
+) -> list[IngestionIssue]:
+    """Check configurable minimum viable completeness criteria."""
+    issues: list[IngestionIssue] = []
+    if len(individuals) < policy.min_individuals:
+        issues.append(
+            IngestionIssue(
+                code="E_ING_MVC_INDIVIDUALS",
+                severity="warning",
+                path="individuals",
+                message=f"Fewer than {policy.min_individuals} individuals provided (NEEDS_DATA)",
+            )
+        )
+    if policy.require_hgvs:
+        for idx, vr in enumerate(variant_records):
+            if not (vr.get("hgvs_c") or vr.get("hgvs_g")):
+                issues.append(
+                    IngestionIssue(
+                        code="E_ING_MVC_HGVS",
+                        severity="warning",
+                        path=f"variant_records[{idx}]",
+                        message="HGVS nomenclature missing (NEEDS_DATA)",
+                    )
+                )
+    if policy.require_zygosity:
+        for idx, vr in enumerate(variant_records):
+            if vr.get("epistemic_state") == "VERIFIED_PRESENT" and vr.get("zygosity", "UNKNOWN") == "UNKNOWN":
+                issues.append(
+                    IngestionIssue(
+                        code="E_ING_MVC_ZYGOSITY",
+                        severity="warning",
+                        path=f"variant_records[{idx}]",
+                        message="Zygosity missing for verified present variant (NEEDS_DATA)",
+                    )
+                )
+    if policy.require_provenance and variant_records and not evidence_items:
+        issues.append(
+            IngestionIssue(
+                code="E_ING_MVC_EVIDENCE",
+                severity="warning",
+                path="evidence_items",
+                message="Assay/lab evidence metadata missing (NEEDS_DATA)",
+            )
+        )
+    return issues
+
+
+def detect_conflicts(
+    variant_records: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[IngestionIssue], list[str]]:
+    """Detect Tier-1 state conflicts vs auto-resolve notation-only differences."""
+    by_person_locus: dict[tuple[str, str], list[int]] = {}
+    for idx, vr in enumerate(variant_records):
+        locus = str(vr.get("locus_id") or vr.get("canonical_hgvs") or vr.get("gene_symbol", ""))
+        by_person_locus.setdefault((str(vr["individual_id"]), locus), []).append(idx)
+
+    updated = [dict(v) for v in variant_records]
+    issues: list[IngestionIssue] = []
+    resolved_notes: list[str] = []
+
+    for (iid, locus), indices in sorted(by_person_locus.items()):
+        if len(indices) < 2:
+            continue
+        states = {str(updated[i].get("epistemic_state")) for i in indices}
+        if "VERIFIED_PRESENT" in states and "VERIFIED_ABSENT" in states:
+            for i in indices:
+                updated[i]["epistemic_state"] = "CONFLICTING"
+            issues.append(
+                IngestionIssue(
+                    code="W_ING_TIER1_CONFLICT",
+                    severity="warning",
+                    path=f"variant_records.{iid}.{locus}",
+                    message="Disagreeing Tier-1 records marked CONFLICTING",
+                )
+            )
+        else:
+            raw_notations = {str(updated[i].get("raw_hgvs") or updated[i].get("hgvs_c") or "") for i in indices}
+            if len(raw_notations) > 1:
+                resolved_notes.append(f"Auto-resolved notation variance at {locus}")
+
+    return updated, issues, resolved_notes
+
+
+def compute_diff(current_ledger: dict[str, Any] | None, next_bundle: dict[str, Any]) -> dict[str, Any]:
+    """Compute structural diff between current ledger version and incoming normalised bundle."""
+    cur = current_ledger or {}
+    cur_inds = {str(i["id"]) for i in cur.get("individuals", [])}
+    nxt_inds = {str(i["id"]) for i in next_bundle.get("individuals", [])}
+    cur_vars = {
+        f"{v['individual_id']}:{v.get('gene_symbol')}:{v.get('hgvs_c') or v.get('hgvs_g')}"
+        for v in cur.get("variant_records", [])
+    }
+    nxt_vars = {
+        f"{v['individual_id']}:{v.get('gene_symbol')}:{v.get('hgvs_c') or v.get('hgvs_g')}"
+        for v in next_bundle.get("variant_records", [])
+    }
+
+    return {
+        "individuals_added": sorted(nxt_inds - cur_inds),
+        "individuals_unchanged": sorted(nxt_inds & cur_inds),
+        "individuals_retired_candidates": sorted(cur_inds - nxt_inds),
+        "variants_added": sorted(nxt_vars - cur_vars),
+        "variants_retired_candidates": sorted(cur_vars - nxt_vars),
+    }
