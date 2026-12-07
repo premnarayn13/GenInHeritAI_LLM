@@ -1,4 +1,4 @@
-﻿"""M9 tests: 6 formats, >=30 invalid fixtures (Part 12.4), >=10 valid fixtures,
+"""M9 tests: 6 formats, >=30 invalid fixtures (Part 12.4), >=10 valid fixtures,
 100% coverage on validators.py, R1-R9 integrity, conflict resolution, and commit idempotency/409.
 """
 
@@ -585,3 +585,56 @@ def test_conflicts_notation_resolution_mvc_and_diff() -> None:
     assert "II1" in diff["individuals_retired_candidates"]
 
 
+def test_direct_validator_edge_branches_for_100pct_coverage() -> None:
+    from app.ingestion.parsers import ParsedBundle
+    from app.ingestion.validators import (
+        apply_epistemic_tagging,
+        validate_r2_ages,
+        validate_r5_builds_and_enums,
+        validate_r7_edge_types,
+    )
+
+    assert (
+        validate_r2_ages(
+            [{"id": "A", "birth_year": 1970}, {"id": "B", "birth_year": 1972}],
+            [{"parent_id": "A", "child_id": "B", "edge_type": "SOCIAL_PARENT"}],
+        )
+        == []
+    )
+    bad_bundle = ParsedBundle(
+        format=IngestionFormat.GENINHERIT_JSON,
+        raw_sha256="0" * 64,
+        individuals=[{"id": "I1"}],
+        genomic_edges=[],
+        evidence_items=[],
+        variant_records=[{"individual_id": "I1", "epistemic_state": "BOGUS"}],
+        phenotype_observations=[],
+    )
+    assert any(i.code == "E_ING_R5_ENUM" for i in validate_r5_builds_and_enums(bad_bundle))
+    assert any(i.code == "E_ING_R7_EDGE_TYPE" for i in validate_r7_edge_types([{"edge_type": "INVALID"}]))
+
+    t_vars, _ = apply_epistemic_tagging([{"individual_id": "I1", "epistemic_state": "STRICT_UNKNOWN"}], [])
+    assert t_vars[0]["unknown_subtype"] == "NOT_TESTED"
+
+    mvc_res_strict = run_ingestion_pipeline(
+        _to_json_bytes(
+            _valid_base_payload(
+                evidence_items=[],
+                variant_records=[{"individual_id": "I1", "gene_symbol": "BRCA1", "epistemic_state": "STRICT_UNKNOWN"}],
+            )
+        ),
+        fmt=IngestionFormat.GENINHERIT_JSON,
+    )
+    codes = {i.code for i in mvc_res_strict.issues}
+    assert {"E_ING_MVC_HGVS", "E_ING_MVC_EVIDENCE"} <= codes
+
+    # Missing zygosity on VERIFIED_PRESENT with strict provenance provided
+    from app.ingestion.validators import evaluate_mvc_gate
+
+    zyg_issues = evaluate_mvc_gate(
+        [{"id": "I1"}],
+        [{"id": "ev1"}],
+        [{"individual_id": "I1", "hgvs_c": "c.1A>G", "epistemic_state": "VERIFIED_PRESENT", "zygosity": "UNKNOWN"}],
+        MvcPolicy(),
+    )
+    assert any(i.code == "E_ING_MVC_ZYGOSITY" for i in zyg_issues)
