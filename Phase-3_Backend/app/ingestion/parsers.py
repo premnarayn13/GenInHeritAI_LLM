@@ -443,3 +443,50 @@ def parse_ingestion_payload(
     return _parse_vcf(text, sha)
 
 
+def _parse_ped(text: str, sha: str) -> ParsedBundle:
+    inds: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    issues: list[IngestionIssue] = []
+    sex_map = {"1": "MALE", "2": "FEMALE", "0": "UNKNOWN"}
+    aff_map = {"1": "UNAFFECTED", "2": "AFFECTED", "0": "UNKNOWN", "-9": "UNKNOWN"}
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        cols = stripped.split()
+        if len(cols) != 6:
+            issues.append(
+                IngestionIssue(code="E_ING_PED_COLS", path=f"line:{lineno}", message="PED row must have 6 columns")
+            )
+            continue
+        _, iid, pat_id, mat_id, sex_code, aff_code = cols
+        if sex_code not in sex_map or aff_code not in aff_map:
+            issues.append(
+                IngestionIssue(
+                    code="E_ING_PED_CODE", path=f"line:{lineno}", message="Invalid PED sex or phenotype code"
+                )
+            )
+            continue
+        sex = sex_map[sex_code]
+        kary = "46,XY" if sex == "MALE" else "46,XX"
+        inds.append({"id": iid, "sex": sex, "karyotype": kary, "affected_status": aff_map[aff_code]})
+        if pat_id != "0":
+            edges.append({"parent_id": pat_id, "child_id": iid, "edge_type": "NUCLEAR_FATHER"})
+        if mat_id != "0":
+            edges.append({"parent_id": mat_id, "child_id": iid, "edge_type": "NUCLEAR_MOTHER"})
+
+    if issues:
+        raise ParseValidationError(issues)
+    return ParsedBundle(
+        format=IngestionFormat.PED,
+        source_build="GRCh38",
+        raw_sha256=sha,
+        individuals=inds,
+        genomic_edges=edges,
+        evidence_items=[],
+        variant_records=[],
+        phenotype_observations=[],
+    )
+
+
