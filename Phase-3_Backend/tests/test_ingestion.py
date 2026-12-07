@@ -506,3 +506,82 @@ def test_30plus_invalid_fixtures(name: str, fmt: IngestionFormat, payload: bytes
     assert any(i.code == expected_code for i in res.issues)
 
 
+def test_conflicts_notation_resolution_mvc_and_diff() -> None:
+    # Conflicting Tier-1 labs vs notation-only conflict auto-resolved
+    payload = _valid_base_payload(
+        variant_records=[
+            {
+                "individual_id": "II1",
+                "gene_symbol": "BRCA1",
+                "locus_id": "loc_conflict",
+                "hgvs_c": "NM_007294.4:c.5266dupC",
+                "zygosity": "HET",
+                "epistemic_state": "VERIFIED_PRESENT",
+                "evidence_id": "ev1",
+            },
+            {
+                "individual_id": "II1",
+                "gene_symbol": "BRCA1",
+                "locus_id": "loc_conflict",
+                "hgvs_c": "c.5266dup",
+                "zygosity": "WT",
+                "epistemic_state": "VERIFIED_ABSENT",
+                "evidence_id": "ev2",
+            },
+        ]
+    )
+    res = run_ingestion_pipeline(_to_json_bytes(payload), fmt=IngestionFormat.GENINHERIT_JSON, current_ledger={})
+    assert res.status == "needs_review"
+    assert res.normalized_ledger is not None
+    assert all(v["epistemic_state"] == "CONFLICTING" for v in res.normalized_ledger["variant_records"])
+    assert any(i.code == "W_ING_TIER1_CONFLICT" for i in res.issues)
+
+    # Notation-only difference -> auto-resolved cleanly
+    notation_only = _valid_base_payload(
+        variant_records=[
+            {
+                "individual_id": "II1",
+                "gene_symbol": "BRCA1",
+                "locus_id": "loc_same",
+                "hgvs_c": "NM_007294.4:c.5266dupC",
+                "zygosity": "HET",
+                "epistemic_state": "VERIFIED_PRESENT",
+                "evidence_id": "ev1",
+            },
+            {
+                "individual_id": "II1",
+                "gene_symbol": "BRCA1",
+                "locus_id": "loc_same",
+                "hgvs_c": "c.5266dup",
+                "zygosity": "HET",
+                "epistemic_state": "VERIFIED_PRESENT",
+                "evidence_id": "ev2",
+            },
+        ]
+    )
+    res2 = run_ingestion_pipeline(_to_json_bytes(notation_only), fmt=IngestionFormat.GENINHERIT_JSON)
+    assert any("Auto-resolved notation" in n for n in res2.notes)
+    assert res2.normalized_ledger is not None
+    assert all(v["epistemic_state"] == "VERIFIED_PRESENT" for v in res2.normalized_ledger["variant_records"])
+
+    # MVC gate emits NEEDS_DATA warnings when HGVS/zygosity/evidence missing
+    mvc_res = run_ingestion_pipeline(
+        _to_json_bytes(
+            _valid_base_payload(
+                individuals=[],
+                genomic_edges=[],
+                evidence_items=[],
+                variant_records=[],
+                phenotype_observations=[],
+            )
+        ),
+        fmt=IngestionFormat.GENINHERIT_JSON,
+        mvc_policy=MvcPolicy(min_individuals=2),
+    )
+    assert mvc_res.status == "needs_data"
+    assert neutralize_csv_cell("=CMD()") == "'=CMD()"
+    assert neutralize_csv_cell("-9") == "-9"
+    diff = compute_diff(_valid_base_payload(), {"individuals": [], "variant_records": []})
+    assert "II1" in diff["individuals_retired_candidates"]
+
+
