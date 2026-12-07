@@ -490,3 +490,60 @@ def _parse_ped(text: str, sha: str) -> ParsedBundle:
     )
 
 
+def _parse_csv(text: str, sha: str, *, table_type: str) -> ParsedBundle:
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames or any(not str(f).strip() for f in reader.fieldnames):
+        raise ParseValidationError(
+            [IngestionIssue(code="E_ING_CSV_HEADER", path="line:1", message="Missing CSV header")]
+        )
+
+    issues: list[IngestionIssue] = []
+    rows: list[dict[str, str]] = []
+    for lineno, row in enumerate(reader, start=2):
+        if None in row:
+            issues.append(IngestionIssue(code="E_ING_CSV_WIDTH", path=f"line:{lineno}", message="Extra CSV columns"))
+            continue
+        clean_row: dict[str, str] = {}
+        for k, v in row.items():
+            if k is None:
+                continue
+            val = (v or "").strip()
+            if val and val.lstrip().startswith(_FORMULA_PREFIXES) and not _SIGNED_NUMBER_RE.match(val):
+                issues.append(
+                    IngestionIssue(
+                        code="E_ING_CSV_INJECTION",
+                        path=f"line:{lineno}.{k}",
+                        message="CSV formula injection prefix rejected",
+                    )
+                )
+            clean_row[k.strip()] = val
+        rows.append(clean_row)
+
+    if issues:
+        raise ParseValidationError(issues)
+
+    inds: list[dict[str, Any]] = []
+    variants: list[dict[str, Any]] = []
+    phenos: list[dict[str, Any]] = []
+    for r in rows:
+        if table_type == "variants" or "gene_symbol" in r:
+            variants.append(r)
+        elif table_type == "phenotypes" or "hpo_id" in r:
+            phenos.append(r)
+        else:
+            if r.get("sex", "").upper() == "MALE" and "karyotype" not in r:
+                r["karyotype"] = "46,XY"
+            inds.append(r)
+
+    return ParsedBundle(
+        format=IngestionFormat.CSV,
+        source_build="GRCh38",
+        raw_sha256=sha,
+        individuals=inds,
+        genomic_edges=[],
+        evidence_items=[],
+        variant_records=variants,
+        phenotype_observations=phenos,
+    )
+
+
