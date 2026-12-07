@@ -303,3 +303,143 @@ def _pydantic_issues(exc: ValidationError) -> list[IngestionIssue]:
     return out
 
 
+def parse_ingestion_payload(
+    raw_bytes: bytes,
+    *,
+    fmt: IngestionFormat,
+    csv_table_type: Literal["individuals", "variants", "phenotypes"] = "individuals",
+) -> ParsedBundle:
+    """Strictly parse and normalise any of the 6 supported formats into internal dicts."""
+    text, sha = _check_raw_bytes(raw_bytes)
+
+    if fmt == IngestionFormat.GENINHERIT_JSON:
+        data = _parse_json_safe(text)
+        try:
+            model = GenInheritJsonIn.model_validate(data)
+        except ValidationError as exc:
+            raise ParseValidationError(_pydantic_issues(exc)) from exc
+        return ParsedBundle(
+            format=fmt,
+            source_build=model.source_build,
+            raw_sha256=sha,
+            individuals=[i.model_dump() for i in model.individuals],
+            genomic_edges=[e.model_dump() for e in model.genomic_edges],
+            evidence_items=[e.model_dump() for e in model.evidence_items],
+            variant_records=[v.model_dump() for v in model.variant_records],
+            phenotype_observations=[p.model_dump() for p in model.phenotype_observations],
+        )
+
+    if fmt == IngestionFormat.PHENOPACKET:
+        data = _parse_json_safe(text)
+        try:
+            pkt = PhenopacketIn.model_validate(data)
+        except ValidationError as exc:
+            raise ParseValidationError(_pydantic_issues(exc)) from exc
+        sex_map = {"MALE": "MALE", "FEMALE": "FEMALE", "OTHER_SEX": "INTERSEX"}
+        iid = pkt.subject.id
+        karyotype = "46,XY" if sex_map.get(pkt.subject.sex) == "MALE" else "46,XX"
+        phenos = [
+            {
+                "individual_id": iid,
+                "hpo_id": feat.type.id,
+                "hpo_label": feat.type.label or feat.type.id,
+                "epistemic_state": "VERIFIED_ABSENT" if feat.excluded else "VERIFIED_PRESENT",
+            }
+            for feat in pkt.phenotypicFeatures
+        ]
+        vars_out: list[dict[str, Any]] = []
+        evs_out: list[dict[str, Any]] = [
+            {"id": f"ev_pkt_{pkt.id}", "tier": "T1", "lab_id": "PHENOPACKET", "assay_type": "PHENOPACKET"}
+        ]
+        for interp in pkt.interpretations:
+            diag = interp.get("diagnosis") or {}
+            for gi in diag.get("genomicInterpretations", []):
+                vc = (gi.get("variantInterpretation") or {}).get("variationDescriptor") or {}
+                gene = (vc.get("geneContext") or {}).get("symbol") or "UNKNOWN"
+                exprs = vc.get("expressions") or []
+                hgvs = exprs[0].get("value") if exprs and isinstance(exprs[0], dict) else vc.get("id", "unknown")
+                vars_out.append(
+                    {
+                        "individual_id": iid,
+                        "gene_symbol": str(gene),
+                        "hgvs_c": str(hgvs),
+                        "epistemic_state": "VERIFIED_PRESENT",
+                        "zygosity": "HET",
+                        "evidence_id": f"ev_pkt_{pkt.id}",
+                        "assay_type": "PHENOPACKET",
+                        "build": "GRCh38",
+                    }
+                )
+        return ParsedBundle(
+            format=fmt,
+            source_build="GRCh38",
+            raw_sha256=sha,
+            individuals=[
+                {
+                    "id": iid,
+                    "sex": sex_map.get(pkt.subject.sex, "UNKNOWN"),
+                    "karyotype": karyotype,
+                    "affected_status": "AFFECTED" if phenos else "UNKNOWN",
+                    "is_proband": True,
+                }
+            ],
+            genomic_edges=[],
+            evidence_items=evs_out,
+            variant_records=vars_out,
+            phenotype_observations=phenos,
+        )
+
+    if fmt == IngestionFormat.FHIR_R4:
+        data = _parse_json_safe(text)
+        try:
+            bundle = FhirBundleIn.model_validate(data)
+        except ValidationError as exc:
+            raise ParseValidationError(_pydantic_issues(exc)) from exc
+        inds: list[dict[str, Any]] = []
+        phenos_f: list[dict[str, Any]] = []
+        for entry in bundle.entry:
+            res = entry.resource
+            sex_code = res.sex.coding[0].code.upper() if res.sex and res.sex.coding else "UNKNOWN"
+            norm_sex = "MALE" if sex_code == "M" else ("FEMALE" if sex_code == "F" else "UNKNOWN")
+            kary = "46,XY" if norm_sex == "MALE" else "46,XX"
+            conds = res.condition
+            inds.append(
+                {
+                    "id": res.id,
+                    "sex": norm_sex,
+                    "karyotype": kary,
+                    "affected_status": "AFFECTED" if conds else "UNAFFECTED",
+                    "deceased": bool(res.deceasedBoolean),
+                }
+            )
+            for c in conds:
+                coding = (c.get("code") or {}).get("coding") or []
+                hpo = coding[0].get("code", "HP:0000001") if coding else "HP:0000001"
+                phenos_f.append(
+                    {
+                        "individual_id": res.id,
+                        "hpo_id": str(hpo),
+                        "hpo_label": str(coding[0].get("display", hpo)) if coding else str(hpo),
+                        "epistemic_state": "VERIFIED_PRESENT",
+                    }
+                )
+        return ParsedBundle(
+            format=fmt,
+            source_build="GRCh38",
+            raw_sha256=sha,
+            individuals=inds,
+            genomic_edges=[],
+            evidence_items=[],
+            variant_records=[],
+            phenotype_observations=phenos_f,
+        )
+
+    if fmt == IngestionFormat.PED:
+        return _parse_ped(text, sha)
+
+    if fmt == IngestionFormat.CSV:
+        return _parse_csv(text, sha, table_type=csv_table_type)
+
+    return _parse_vcf(text, sha)
+
+
