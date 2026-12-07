@@ -182,3 +182,327 @@ def test_10_valid_fixtures_across_formats(fmt: IngestionFormat, payload: bytes, 
 
 
 # >= 30 Invalid fixtures covering every failure mode listed in Part 12.4
+def _make_invalid_cases() -> list[tuple[str, IngestionFormat, bytes, str]]:
+    deep: Any = {"a": 1}
+    for _ in range(25):
+        deep = {"nested": deep}
+
+    return [
+        ("empty", IngestionFormat.GENINHERIT_JSON, b"", "E_ING_EMPTY"),
+        ("oversized_5mb", IngestionFormat.GENINHERIT_JSON, b"a" * (5 * 1024 * 1024 + 1), "E_ING_SIZE_LIMIT"),
+        ("null_byte", IngestionFormat.GENINHERIT_JSON, b'{"a": "\x00"}', "E_ING_NULL_BYTE"),
+        ("bad_utf8", IngestionFormat.GENINHERIT_JSON, b"\xff\xfe\xfd", "E_ING_UTF8"),
+        ("xml_prohibited", IngestionFormat.GENINHERIT_JSON, b"<root><node/></root>", "E_ING_XML_PROHIBITED"),
+        ("bad_json_syntax", IngestionFormat.GENINHERIT_JSON, b"{bad json", "E_ING_JSON_SYNTAX"),
+        ("json_depth_exceeded", IngestionFormat.GENINHERIT_JSON, _to_json_bytes(deep), "E_ING_JSON_DEPTH"),
+        ("json_list_root", IngestionFormat.GENINHERIT_JSON, b"[1, 2, 3]", "E_ING_JSON_ROOT"),
+        (
+            "unknown_field_strict",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes({**_valid_base_payload(), "extra_bad": 1}),
+            "E_ING_SCHEMA",
+        ),
+        (
+            "unknown_enum_sex",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(_valid_base_payload(individuals=[{"id": "I1", "sex": "ROBOT"}])),
+            "E_ING_SCHEMA",
+        ),
+        (
+            "r1_male_46xx_no_sry",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    individuals=[{"id": "I1", "sex": "MALE", "karyotype": "46,XX", "sry_positive": False}],
+                    genomic_edges=[],
+                    variant_records=[],
+                    phenotype_observations=[],
+                )
+            ),
+            "E_ING_R1_SEX_KARYOTYPE",
+        ),
+        (
+            "r1_female_46xy",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    individuals=[{"id": "I1", "sex": "FEMALE", "karyotype": "46,XY"}],
+                    genomic_edges=[],
+                    variant_records=[],
+                    phenotype_observations=[],
+                )
+            ),
+            "E_ING_R1_SEX_KARYOTYPE",
+        ),
+        (
+            "r2_death_before_birth",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    individuals=[
+                        {"id": "I1", "sex": "MALE", "karyotype": "46,XY", "birth_year": 1990, "death_year": 1980}
+                    ],
+                    genomic_edges=[],
+                    variant_records=[],
+                    phenotype_observations=[],
+                )
+            ),
+            "E_ING_R2_LIFESPAN",
+        ),
+        (
+            "r2_impossible_parent_age_young",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    individuals=[
+                        {"id": "P", "sex": "MALE", "karyotype": "46,XY", "birth_year": 1990},
+                        {"id": "C", "sex": "FEMALE", "karyotype": "46,XX", "birth_year": 1995},
+                    ],
+                    genomic_edges=[{"parent_id": "P", "child_id": "C", "edge_type": "NUCLEAR_FATHER"}],
+                    variant_records=[],
+                    phenotype_observations=[],
+                )
+            ),
+            "E_ING_R2_PARENT_AGE",
+        ),
+        (
+            "r2_impossible_parent_age_old",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    individuals=[
+                        {"id": "P", "sex": "MALE", "karyotype": "46,XY", "birth_year": 1800},
+                        {"id": "C", "sex": "FEMALE", "karyotype": "46,XX", "birth_year": 1990},
+                    ],
+                    genomic_edges=[{"parent_id": "P", "child_id": "C", "edge_type": "NUCLEAR_FATHER"}],
+                    variant_records=[],
+                    phenotype_observations=[],
+                )
+            ),
+            "E_ING_R2_PARENT_AGE",
+        ),
+        (
+            "r3_cycle",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    individuals=[
+                        {"id": "A", "sex": "MALE", "karyotype": "46,XY"},
+                        {"id": "B", "sex": "MALE", "karyotype": "46,XY"},
+                    ],
+                    genomic_edges=[
+                        {"parent_id": "A", "child_id": "B", "edge_type": "NUCLEAR_FATHER"},
+                        {"parent_id": "B", "child_id": "A", "edge_type": "NUCLEAR_FATHER"},
+                    ],
+                    variant_records=[],
+                    phenotype_observations=[],
+                )
+            ),
+            "E_ING_R3_CYCLE",
+        ),
+        (
+            "r4_duplicate_ind_id",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    individuals=[
+                        {"id": "A", "sex": "MALE", "karyotype": "46,XY"},
+                        {"id": "A", "sex": "MALE", "karyotype": "46,XY"},
+                    ],
+                    genomic_edges=[],
+                    variant_records=[],
+                    phenotype_observations=[],
+                )
+            ),
+            "E_ING_R4_DUP_ID",
+        ),
+        (
+            "r4_duplicate_ev_id",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    evidence_items=[
+                        {"id": "ev1", "lab_id": "L", "assay_type": "WES"},
+                        {"id": "ev1", "lab_id": "L", "assay_type": "WGS"},
+                    ],
+                )
+            ),
+            "E_ING_R4_DUP_EVIDENCE",
+        ),
+        (
+            "r4_dangling_edge",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    genomic_edges=[{"parent_id": "MISSING", "child_id": "II1", "edge_type": "NUCLEAR_FATHER"}],
+                )
+            ),
+            "E_ING_R4_DANGLING_EDGE",
+        ),
+        (
+            "r4_two_fathers",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    genomic_edges=[
+                        {"parent_id": "I1", "child_id": "II1", "edge_type": "NUCLEAR_FATHER"},
+                        {"parent_id": "I2", "child_id": "II1", "edge_type": "NUCLEAR_FATHER"},
+                    ],
+                )
+            ),
+            "E_ING_R4_MULTI_PARENT",
+        ),
+        (
+            "r4_dangling_variant_ind",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    variant_records=[
+                        {"individual_id": "NOPE", "gene_symbol": "BRCA1", "epistemic_state": "STRICT_UNKNOWN"}
+                    ]
+                )
+            ),
+            "E_ING_R4_DANGLING_VAR",
+        ),
+        (
+            "r4_dangling_pheno_ind",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(phenotype_observations=[{"individual_id": "NOPE", "hpo_id": "HP:0000001"}])
+            ),
+            "E_ING_R4_DANGLING_PHENO",
+        ),
+        (
+            "r5_mixed_builds",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    variant_records=[
+                        {
+                            "individual_id": "I1",
+                            "gene_symbol": "G1",
+                            "build": "GRCh37",
+                            "epistemic_state": "STRICT_UNKNOWN",
+                        },
+                        {
+                            "individual_id": "II1",
+                            "gene_symbol": "G2",
+                            "build": "GRCh38",
+                            "epistemic_state": "STRICT_UNKNOWN",
+                        },
+                    ]
+                )
+            ),
+            "E_ING_R5_MIXED_BUILD",
+        ),
+        (
+            "r6_y_variant_in_female",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    variant_records=[
+                        {
+                            "individual_id": "II1",
+                            "gene_symbol": "SRY",
+                            "chromosome": "Y",
+                            "zygosity": "HEMI",
+                            "epistemic_state": "VERIFIED_PRESENT",
+                            "evidence_id": "ev1",
+                        }
+                    ]
+                )
+            ),
+            "E_ING_R6_Y_IN_FEMALE",
+        ),
+        (
+            "r6_y_het",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    variant_records=[
+                        {
+                            "individual_id": "I1",
+                            "gene_symbol": "SRY",
+                            "chromosome": "Y",
+                            "zygosity": "HET",
+                            "epistemic_state": "VERIFIED_PRESENT",
+                            "evidence_id": "ev1",
+                        }
+                    ]
+                )
+            ),
+            "E_ING_R6_PLOIDY",
+        ),
+        (
+            "r8_missing_provenance",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    variant_records=[
+                        {"individual_id": "II1", "gene_symbol": "BRCA1", "epistemic_state": "VERIFIED_PRESENT"}
+                    ]
+                )
+            ),
+            "E_ING_R8_MISSING_PROVENANCE",
+        ),
+        (
+            "r9_mz_twin_sex_discordant",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    individuals=[
+                        {"id": "T1", "sex": "MALE", "karyotype": "46,XY", "twin_group_id": "tw", "twin_zygosity": "MZ"},
+                        {
+                            "id": "T2",
+                            "sex": "FEMALE",
+                            "karyotype": "46,XX",
+                            "twin_group_id": "tw",
+                            "twin_zygosity": "MZ",
+                        },
+                    ],
+                    genomic_edges=[],
+                    variant_records=[],
+                    phenotype_observations=[],
+                )
+            ),
+            "E_ING_R9_MZ_SEX_DISCORDANCE",
+        ),
+        (
+            "r9_twin_singleton",
+            IngestionFormat.GENINHERIT_JSON,
+            _to_json_bytes(
+                _valid_base_payload(
+                    individuals=[
+                        {"id": "T1", "sex": "MALE", "karyotype": "46,XY", "twin_group_id": "tw", "twin_zygosity": "DZ"}
+                    ],
+                    genomic_edges=[],
+                    variant_records=[],
+                    phenotype_observations=[],
+                )
+            ),
+            "E_ING_R9_TWIN_SINGLETON",
+        ),
+        ("csv_formula_eq", IngestionFormat.CSV, b"id,sex\n=CMD('calc'),MALE\n", "E_ING_CSV_INJECTION"),
+        ("csv_formula_at", IngestionFormat.CSV, b"id,sex\n@SUM(1+1),MALE\n", "E_ING_CSV_INJECTION"),
+        ("csv_empty_header", IngestionFormat.CSV, b"   \n", "E_ING_CSV_HEADER"),
+        ("ped_wrong_cols", IngestionFormat.PED, b"F1 I1 0 0\n", "E_ING_PED_COLS"),
+        ("ped_bad_code", IngestionFormat.PED, b"F1 I1 0 0 9 2\n", "E_ING_PED_CODE"),
+        ("vcf_missing_meta", IngestionFormat.VCF, b"chr1\t10\t.\tA\tG\t.\t.\t.\tGT\t0/1\n", "E_ING_VCF_NO_HEADER"),
+        (
+            "vcf_over_5000",
+            IngestionFormat.VCF,
+            b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n"
+            + (b"1\t10\t.\tA\tG\t.\t.\tGENE=G\tGT\t0/1\n" * 5001),
+            "E_ING_VCF_LIMIT",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(("name", "fmt", "payload", "expected_code"), _make_invalid_cases())
+def test_30plus_invalid_fixtures(name: str, fmt: IngestionFormat, payload: bytes, expected_code: str) -> None:
+    _ = name
+    res = run_ingestion_pipeline(payload, fmt=fmt)
+    assert res.status == "rejected"
+    assert any(i.code == expected_code for i in res.issues)
+
+
