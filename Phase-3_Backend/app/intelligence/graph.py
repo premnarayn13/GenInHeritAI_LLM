@@ -1,4 +1,4 @@
-﻿"""Property graph builder, bounded subgraph query (<=500 nodes / <=2000 edges), and path explainer (Part 7)."""
+"""Property graph builder, bounded subgraph query (<=500 nodes / <=2000 edges), and path explainer (Part 7)."""
 
 from __future__ import annotations
 
@@ -253,3 +253,92 @@ def build_property_graph(
     )
 
 
+def query_subgraph(
+    graph: PropertyGraph,
+    *,
+    center: str | None = None,
+    radius: int = 2,
+    node_types: set[str] | None = None,
+    edge_types: set[str] | None = None,
+) -> PropertyGraph:
+    """Return bounded subgraph adhering to hard limits (<=500 nodes, <=2000 edges, Part 7.6)."""
+    nodes_by_id = {n.node_id: n for n in graph.nodes}
+    selected_ids: set[str]
+
+    if center and center in nodes_by_id:
+        adj: dict[str, list[str]] = {nid: [] for nid in nodes_by_id}
+        for e in graph.edges:
+            if edge_types and e.edge_type not in edge_types:
+                continue
+            adj.setdefault(e.src, []).append(e.dst)
+            adj.setdefault(e.dst, []).append(e.src)
+        visited: set[str] = {center}
+        q: deque[tuple[str, int]] = deque([(center, 0)])
+        while q and len(visited) < MAX_SUBGRAPH_NODES:
+            cur, depth = q.popleft()
+            if depth >= radius:
+                continue
+            for nxt in adj.get(cur, []):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    q.append((nxt, depth + 1))
+                    if len(visited) >= MAX_SUBGRAPH_NODES:
+                        break
+        selected_ids = visited
+    else:
+        selected_ids = set(list(nodes_by_id)[:MAX_SUBGRAPH_NODES])
+
+    if node_types:
+        selected_ids = {nid for nid in selected_ids if nodes_by_id[nid].node_type in node_types}
+
+    nodes_out = tuple(nodes_by_id[nid] for nid in sorted(selected_ids))[:MAX_SUBGRAPH_NODES]
+    kept_set = {n.node_id for n in nodes_out}
+    edges_out = tuple(
+        e
+        for e in graph.edges
+        if e.src in kept_set and e.dst in kept_set and (not edge_types or e.edge_type in edge_types)
+    )[:MAX_SUBGRAPH_EDGES]
+
+    return PropertyGraph(
+        family_id=graph.family_id,
+        ledger_version=graph.ledger_version,
+        nodes=nodes_out,
+        edges=edges_out,
+    )
+
+
+def shortest_evidence_path(
+    graph: PropertyGraph,
+    *,
+    src: str,
+    dst: str,
+) -> list[dict[str, str]]:
+    """Return shortest evidence path between two nodes with edge types (Part 7.5)."""
+    adj: dict[str, list[tuple[str, GraphEdge]]] = {}
+    for e in graph.edges:
+        adj.setdefault(e.src, []).append((e.dst, e))
+        adj.setdefault(e.dst, []).append((e.src, e))
+
+    if src == dst:
+        return []
+    visited = {src}
+    q: deque[tuple[str, list[GraphEdge]]] = deque([(src, [])])
+    while q:
+        cur, path = q.popleft()
+        for nxt, edge in adj.get(cur, []):
+            if nxt in visited:
+                continue
+            new_path = [*path, edge]
+            if nxt == dst:
+                return [
+                    {
+                        "from": e.src,
+                        "to": e.dst,
+                        "edge_type": e.edge_type,
+                        "evidence_ref": e.evidence_ref or "",
+                    }
+                    for e in new_path
+                ]
+            visited.add(nxt)
+            q.append((nxt, new_path))
+    return []
