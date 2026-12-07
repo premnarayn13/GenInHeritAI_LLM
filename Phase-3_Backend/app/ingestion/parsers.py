@@ -1,4 +1,4 @@
-﻿"""Strict UTF-8 ingestion parsers for all 6 Part 12 formats (no XML, depth <=20, <=5 MB)."""
+"""Strict UTF-8 ingestion parsers for all 6 Part 12 formats (no XML, depth <=20, <=5 MB)."""
 
 from __future__ import annotations
 
@@ -547,3 +547,116 @@ def _parse_csv(text: str, sha: str, *, table_type: str) -> ParsedBundle:
     )
 
 
+def _parse_vcf(text: str, sha: str) -> ParsedBundle:
+    has_fileformat = False
+    has_header = False
+    sample_names: list[str] = []
+    build = "GRCh38"
+    variants: list[dict[str, Any]] = []
+    record_count = 0
+    issues: list[IngestionIssue] = []
+
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("##"):
+            if stripped.startswith("##fileformat=VCFv4."):
+                has_fileformat = True
+            if "GRCh37" in stripped or "hg19" in stripped:
+                build = "GRCh37"
+            continue
+        if stripped.startswith("#CHROM"):
+            cols = stripped.split("\t")
+            if len(cols) < 10:
+                issues.append(
+                    IngestionIssue(
+                        code="E_ING_VCF_HEADER",
+                        path=f"line:{lineno}",
+                        message="VCF must include FORMAT and sample column",
+                    )
+                )
+                break
+            has_header = True
+            sample_names = cols[9:]
+            continue
+
+        if not has_header:
+            issues.append(
+                IngestionIssue(
+                    code="E_ING_VCF_NO_HEADER",
+                    path=f"line:{lineno}",
+                    message="VCF variant row appeared before #CHROM header",
+                )
+            )
+            break
+
+        record_count += 1
+        if record_count > MAX_VCF_RECORDS:
+            raise ParseValidationError(
+                [
+                    IngestionIssue(
+                        code="E_ING_VCF_LIMIT",
+                        path=f"line:{lineno}",
+                        message=f"VCF exceeds {MAX_VCF_RECORDS} record cap",
+                    )
+                ]
+            )
+        cols = stripped.split("\t")
+        if len(cols) != 9 + len(sample_names):
+            issues.append(IngestionIssue(code="E_ING_VCF_COLS", path=f"line:{lineno}", message="VCF column mismatch"))
+            continue
+
+        chrom, pos, _vid, ref, alt, _qual, _flt, info, fmt_str = cols[:9]
+        gene = "UNKNOWN"
+        for item in info.split(";"):
+            if item.startswith("GENE="):
+                gene = item.split("=", 1)[1]
+                break
+
+        fmt_keys = fmt_str.split(":")
+        gt_idx = fmt_keys.index("GT") if "GT" in fmt_keys else 0
+        for s_name, s_val in zip(sample_names, cols[9:], strict=True):
+            s_parts = s_val.split(":")
+            gt = s_parts[gt_idx] if gt_idx < len(s_parts) else "./."
+            if gt in ("0/1", "1/0", "0|1", "1|0"):
+                epi, zyg = "VERIFIED_PRESENT", "HET"
+            elif gt in ("1/1", "1|1"):
+                epi, zyg = "VERIFIED_PRESENT", "HOM"
+            elif gt in ("0/0", "0|0"):
+                epi, zyg = "VERIFIED_ABSENT", "WT"
+            else:
+                epi, zyg = "STRICT_UNKNOWN", "UNKNOWN"
+            variants.append(
+                {
+                    "individual_id": s_name,
+                    "gene_symbol": gene,
+                    "locus_id": f"{chrom}:{pos}:{ref}>{alt}",
+                    "chromosome": chrom.removeprefix("chr"),
+                    "build": build,
+                    "hgvs_g": f"g.{pos}{ref}>{alt}",
+                    "zygosity": zyg,
+                    "epistemic_state": epi,
+                    "unknown_subtype": "NO_CALL" if epi == "STRICT_UNKNOWN" else None,
+                    "evidence_id": "ev_vcf_upload",
+                    "assay_type": "VCF_IMPORT",
+                }
+            )
+
+    if not has_fileformat or not has_header:
+        issues.append(IngestionIssue(code="E_ING_VCF_META", path="line:1", message="Missing VCFv4 header lines"))
+    if issues:
+        raise ParseValidationError(issues)
+
+    inds = [{"id": s, "sex": "UNKNOWN", "karyotype": "46,XX", "affected_status": "UNKNOWN"} for s in sample_names]
+    evs = [{"id": "ev_vcf_upload", "tier": "T1", "lab_id": "VCF_UPLOAD", "assay_type": "VCF_IMPORT"}]
+    return ParsedBundle(
+        format=IngestionFormat.VCF,
+        source_build=build,
+        raw_sha256=sha,
+        individuals=inds,
+        genomic_edges=[],
+        evidence_items=evs,
+        variant_records=variants,
+        phenotype_observations=[],
+    )
