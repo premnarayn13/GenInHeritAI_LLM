@@ -220,3 +220,86 @@ class ParseValidationError(ValueError):
         super().__init__(f"Ingestion parse failed with {len(issues)} issue(s)")
 
 
+def neutralize_csv_cell(value: str) -> str:
+    """Neutralize spreadsheet formula prefixes on CSV export."""
+    if value and value.lstrip().startswith(_FORMULA_PREFIXES) and not _SIGNED_NUMBER_RE.match(value.strip()):
+        return f"'{value}"
+    return value
+
+
+def _check_raw_bytes(raw_bytes: bytes) -> tuple[str, str]:
+    if not raw_bytes:
+        raise ParseValidationError([IngestionIssue(code="E_ING_EMPTY", path="$", message="Empty upload payload")])
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise ParseValidationError(
+            [IngestionIssue(code="E_ING_SIZE_LIMIT", path="$", message="Payload exceeds 5 MB maximum size")]
+        )
+    if b"\x00" in raw_bytes:
+        raise ParseValidationError([IngestionIssue(code="E_ING_NULL_BYTE", path="$", message="Null bytes prohibited")])
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ParseValidationError(
+            [IngestionIssue(code="E_ING_UTF8", path="$", message="Payload must be valid UTF-8")]
+        ) from exc
+    if text.lstrip().startswith("<"):
+        raise ParseValidationError(
+            [IngestionIssue(code="E_ING_XML_PROHIBITED", path="$", message="XML payloads are prohibited")]
+        )
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    return text, sha
+
+
+def _measure_json_depth(obj: Any) -> int:
+    stack: list[tuple[Any, int]] = [(obj, 1)]
+    max_depth = 1
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            max_depth = depth
+        if max_depth > MAX_JSON_DEPTH:
+            return max_depth
+        if isinstance(cur, dict):
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+        elif isinstance(cur, list):
+            for v in cur:
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+    return max_depth
+
+
+def _parse_json_safe(text: str) -> Any:
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ParseValidationError(
+            [IngestionIssue(code="E_ING_JSON_SYNTAX", path="$", message=f"Invalid JSON at line {exc.lineno}")]
+        ) from exc
+    if _measure_json_depth(parsed) > MAX_JSON_DEPTH:
+        raise ParseValidationError(
+            [
+                IngestionIssue(
+                    code="E_ING_JSON_DEPTH",
+                    path="$",
+                    message=f"JSON nesting depth exceeds maximum of {MAX_JSON_DEPTH}",
+                )
+            ]
+        )
+    if not isinstance(parsed, dict):
+        raise ParseValidationError(
+            [IngestionIssue(code="E_ING_JSON_ROOT", path="$", message="Root JSON value must be an object")]
+        )
+    return parsed
+
+
+def _pydantic_issues(exc: ValidationError) -> list[IngestionIssue]:
+    out: list[IngestionIssue] = []
+    for err in exc.errors():
+        loc = ".".join(str(x) for x in err.get("loc", ()))
+        msg = str(err.get("msg", "validation error")).split(" [", 1)[0]
+        out.append(IngestionIssue(code="E_ING_SCHEMA", path=f"$.{loc}" if loc else "$", message=msg))
+    return out
+
+
