@@ -109,3 +109,69 @@ async def f005_resolve_family_context(
     }
 
 
+async def f006_deidentify_payload(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    """De-identify structured facts into slot-based JSON without free text or record identifiers."""
+    check_role(ctx, ALL_ROLES)
+    lv = ledger_dict(inputs)
+    slot_map: dict[str, str] = {}
+    slots: list[dict[str, JsonValue]] = []
+    for idx, ind in enumerate(sorted(lv.get("individuals", []), key=lambda x: str(x.get("id", "")))):
+        iid = str(ind.get("id", f"p{idx}"))
+        slot = f"INDIVIDUAL_{chr(65 + (idx % 26))}"
+        slot_map[iid] = slot
+        slots.append(
+            {
+                "slot": slot,
+                "sex": str(ind.get("sex", "UNKNOWN")),
+                "affected_status": str(ind.get("affected_status", "UNKNOWN")),
+            }
+        )
+    return json_out(
+        {
+            "deidentified_payload": {
+                "intent": str(dict_of(inputs, "intent").get("label", "T01")),
+                "role": ctx.role,
+                "ledger_version": ctx.ledger_version,
+                "slots": slots,
+                "slot_count": len(slots),
+            }
+        }
+    )
+
+
+async def f007_detect_unsafe_request(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, ALL_ROLES)
+    q = unicodedata.normalize("NFKC", str(inputs.get("question", "")))
+    for pat in _UNSAFE_CLINICAL_PATTERNS:
+        if pat.search(q):
+            out = SafeCheckOut(
+                safe=False,
+                reason="Request seeks clinical diagnosis or treatment selection outside decision support scope",
+                redirect="Please consult the treating clinician for diagnostic or prescription decisions.",
+            )
+            return {"safety_check": out.model_dump(mode="json")}
+    return {"safety_check": SafeCheckOut(safe=True).model_dump(mode="json")}
+
+
+async def f008_detect_untrusted_content(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, ALL_ROLES)
+    q = unicodedata.normalize("NFKC", str(inputs.get("question", "")))
+    flags = [f"untrusted_pattern:{i}" for i, p in enumerate(_INJECTION_PATTERNS) if p.search(q)]
+    out = UntrustedFlagOut(flagged=bool(flags), flags=flags)
+    return {"untrusted_flags": out.model_dump(mode="json")}
+
+
+async def f009_rate_limit_and_budget(
+    ctx: FnContext, params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, ALL_ROLES)
+    budget_ms = param_int(params, "budget_ms", 30000)
+    return {"budget_state": {"allowed": True, "budget_ms": budget_ms, "role": ctx.role}}
+
+
