@@ -221,3 +221,35 @@ def test_build_property_graph_and_nx() -> None:
     assert nx_g.number_of_nodes() == len(pg.nodes)
 
 
+def test_query_subgraph_and_hard_caps() -> None:
+    pg = build_property_graph(_rich_ledger())
+    sub = query_subgraph(pg, center="P1", radius=1, node_types={"Individual"})
+    assert len(sub.nodes) <= MAX_SUBGRAPH_NODES
+    assert all(n.node_type == "Individual" for n in sub.nodes)
+
+    # Global fallback without center + hard cap > 500 nodes / > 2000 edges
+    huge_inds = [{"id": f"I{i}", "sex": "MALE", "affected_status": "UNAFFECTED"} for i in range(600)]
+    huge_edges = [
+        {"parent_id": f"I{i}", "child_id": f"I{(i + j) % 600}", "edge_type": "NUCLEAR_FATHER"}
+        for i in range(550)
+        for j in range(1, 5)
+    ]
+    huge_pg = build_property_graph(
+        {"family_id": "big", "version": 1, "individuals": huge_inds, "genomic_edges": huge_edges}
+    )
+    capped = query_subgraph(huge_pg, center="I0", radius=10)
+    assert len(capped.nodes) <= MAX_SUBGRAPH_NODES
+    assert len(capped.edges) <= MAX_SUBGRAPH_EDGES
+    uncapped_no_center = query_subgraph(huge_pg)
+    assert len(uncapped_no_center.nodes) <= MAX_SUBGRAPH_NODES
+
+
+def test_shortest_evidence_path() -> None:
+    pg = build_property_graph(_rich_ledger())
+    assert shortest_evidence_path(pg, src="P1", dst="P1") == []
+    path = shortest_evidence_path(pg, src="P1", dst="ev1")
+    assert len(path) >= 1
+    assert any(step["edge_type"] in ("SUPPORTED_BY", "HAS_PHENOTYPE", "CARRIES") for step in path)
+    assert shortest_evidence_path(pg, src="GH1", dst="nonexistent-node") == []
+
+
