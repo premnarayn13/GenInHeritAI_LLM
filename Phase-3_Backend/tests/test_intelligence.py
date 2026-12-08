@@ -1,4 +1,4 @@
-﻿"""M7 tests: Property graph builder, bounded subgraph query, shortest evidence path,
+"""M7 tests: Property graph builder, bounded subgraph query, shortest evidence path,
 all 16 relationship pattern detectors (P01-P16), and planner flag extraction.
 """
 
@@ -317,3 +317,17 @@ def test_all_16_detectors_rich_and_sparse() -> None:
     assert all(i.status == "insufficient_data" for i in empty_insights)
 
 
+def test_extract_planner_flags() -> None:
+    kb = FileKnowledgeClient()
+    ledger = _rich_ledger()
+    pg = build_property_graph(ledger, knowledge=kb)
+    insights = run_all_detectors(pg, knowledge=kb)
+    flags = extract_planner_flags(insights, ledger)
+    assert flags["has_consanguinity"] is True
+    assert flags["has_male_to_male"] is True
+    assert flags["has_conflicts"] is True
+    assert flags["has_untested"] is True
+    assert flags["has_ghost_nodes"] is True
+    assert flags["x_non_par"] is True
+    assert flags["mitochondrial"] is True
+    assert flags["two_het_recessive"] is True
