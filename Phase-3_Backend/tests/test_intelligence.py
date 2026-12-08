@@ -253,3 +253,67 @@ def test_shortest_evidence_path() -> None:
     assert shortest_evidence_path(pg, src="GH1", dst="nonexistent-node") == []
 
 
+def test_all_16_detectors_rich_and_sparse() -> None:
+    kb = FileKnowledgeClient()
+    rich_ledger = _rich_ledger()
+    rich_pg = build_property_graph(rich_ledger, knowledge=kb)
+    insights = run_all_detectors(rich_pg, knowledge=kb)
+    assert len(ALL_DETECTORS) == 16
+    by_type = {i.type: i for i in insights}
+    assert by_type["P01"].status == "active"
+    assert by_type["P02"].status == "active"
+    assert by_type["P03"].status == "active"
+    assert by_type["P04"].status == "active"
+    assert by_type["P05"].status == "active"
+    assert by_type["P07"].status == "active"
+    assert by_type["P07"].details.get("repeat_gene") is True
+    assert by_type["P09"].status == "active"
+    assert by_type["P10"].status == "active"
+    assert by_type["P12"].status == "active"
+    assert by_type["P13"].status == "active"
+    assert by_type["P14"].status == "active"
+    assert by_type["P15"].status == "active"
+
+    # Maternal-line only (P06), branch clustering (P08), discordance (P11), Mendelian discrepancy (P16)
+    special_ledger: dict[str, Any] = {
+        "family_id": "fam-spec",
+        "version": 1,
+        "individuals": [
+            {"id": "M0", "sex": "FEMALE", "affected_status": "AFFECTED"},
+            {"id": "F0", "sex": "MALE", "affected_status": "UNAFFECTED"},
+            {"id": "C1", "sex": "FEMALE", "affected_status": "AFFECTED"},
+            {"id": "C2", "sex": "MALE", "affected_status": "UNAFFECTED"},  # unaffected carrier -> P11
+            {"id": "GC1", "sex": "MALE", "affected_status": "AFFECTED"},
+            {"id": "UNREL", "sex": "MALE", "affected_status": "UNAFFECTED"},
+        ],
+        "genomic_edges": [
+            {"parent_id": "M0", "child_id": "C1", "edge_type": "NUCLEAR_MOTHER"},
+            {"parent_id": "F0", "child_id": "C1", "edge_type": "NUCLEAR_FATHER"},
+            {"parent_id": "M0", "child_id": "C2", "edge_type": "NUCLEAR_MOTHER"},
+            {"parent_id": "F0", "child_id": "C2", "edge_type": "NUCLEAR_FATHER"},
+            {"parent_id": "C1", "child_id": "GC1", "edge_type": "NUCLEAR_MOTHER"},
+            {"parent_id": "UNREL", "child_id": "GC1", "edge_type": "NUCLEAR_FATHER"},
+        ],
+        "variant_records": [
+            # C2 carries var even though both parents M0 and F0 are verified absent -> P16 + P11
+            {"individual_id": "M0", "gene_symbol": "MT-TL1", "epistemic_state": "VERIFIED_ABSENT"},
+            {"individual_id": "F0", "gene_symbol": "MT-TL1", "epistemic_state": "VERIFIED_ABSENT"},
+            {"individual_id": "C2", "gene_symbol": "MT-TL1", "epistemic_state": "VERIFIED_PRESENT"},
+            # GC1 affected but verified absent -> P11 phenocopy candidate
+            {"individual_id": "GC1", "gene_symbol": "MT-TL1", "epistemic_state": "VERIFIED_ABSENT"},
+        ],
+    }
+    spec_pg = build_property_graph(special_ledger)
+    spec_by_type = {i.type: i for i in run_all_detectors(spec_pg)}
+    assert spec_by_type["P06"].status == "active"
+    assert spec_by_type["P08"].status == "active"
+    assert spec_by_type["P11"].status == "active"
+    assert spec_by_type["P16"].status == "active"
+
+    # Sparse empty ledger emits insufficient_data rather than fabricating hits
+    empty_pg = build_property_graph({"family_id": "empty", "version": 1, "individuals": []})
+    empty_insights = run_all_detectors(empty_pg)
+    assert all(isinstance(i, DetectedInsight) for i in empty_insights)
+    assert all(i.status == "insufficient_data" for i in empty_insights)
+
+
