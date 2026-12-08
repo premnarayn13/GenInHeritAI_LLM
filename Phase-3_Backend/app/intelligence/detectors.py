@@ -1,4 +1,4 @@
-﻿"""16 Deterministic relationship pattern detectors P01-P16 (Part 7.3-7.4).
+"""16 Deterministic relationship pattern detectors P01-P16 (Part 7.3-7.4).
 
 Every detector is a pure function: `(graph, knowledge, params) -> list[DetectedInsight]`.
 Never invents patterns from insufficient data; emits `insufficient_data` or empty hits cleanly.
@@ -498,3 +498,127 @@ def detect_p14_fragile_inference(
     ]
 
 
+def detect_p15_cohort_shift(
+    graph: PropertyGraph, _knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    inds = _individuals(graph)
+    parents = {p for p, _, _ in _parent_edges(graph)}
+    children = {c for _, c, _ in _parent_edges(graph)}
+    older = []
+    younger = []
+    for e in graph.edges:
+        if e.edge_type == "HAS_PHENOTYPE" and e.src in inds:
+            age = _to_float(e.attrs.get("onset_age"))
+            if age is None:
+                continue
+            if e.src in parents and e.src not in children:
+                older.append(age)
+            elif e.src in children:
+                younger.append(age)
+    if len(older) < 3 or len(younger) < 3:
+        return [
+            DetectedInsight(
+                type="P15",
+                title="Cohort onset shift",
+                strength=0.0,
+                status="insufficient_data",
+                details={"older_n": len(older), "younger_n": len(younger)},
+            )
+        ]
+    res = mannwhitneyu(older, younger, alternative="two-sided")
+    return [
+        DetectedInsight(
+            type="P15",
+            title=f"Inter-generational onset shift (U={float(res.statistic):.1f}, p={float(res.pvalue):.4f})",
+            strength=round(1.0 - float(res.pvalue), 4),
+            details={"statistic": float(res.statistic), "p_value": float(res.pvalue)},
+        )
+    ]
+
+
+def detect_p16_mendelian_inconsistency(
+    graph: PropertyGraph, _knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    absent = _absent_set(graph)
+    carriers = _carrier_set(graph)
+    mothers: dict[str, str] = {}
+    fathers: dict[str, str] = {}
+    for p, c, sub in _parent_edges(graph):
+        if sub == "NUCLEAR_MOTHER":
+            mothers[c] = p
+        elif sub == "NUCLEAR_FATHER":
+            fathers[c] = p
+    inconsistent: list[str] = []
+    for child_id in carriers:
+        m, f = mothers.get(child_id), fathers.get(child_id)
+        if m in absent and f in absent:
+            inconsistent.append(child_id)
+    if not inconsistent:
+        return []
+    return [
+        DetectedInsight(
+            type="P16",
+            title=f"Mendelian genotype discrepancy for {len(inconsistent)} child(ren) with verified-absent parents",
+            strength=float(len(inconsistent)),
+            entities=tuple(sorted(inconsistent)),
+            caveats=(
+                "Verify parentage, screen parental mosaicism, and apply de novo gates G1-G5 before calling de novo",
+            ),
+            details={"individuals": inconsistent},
+        )
+    ]
+
+
+ALL_DETECTORS = (
+    detect_p01_vertical_transmission,
+    detect_p02_skipped_generation,
+    detect_p03_male_to_male,
+    detect_p04_sex_bias,
+    detect_p05_consanguinity_loop,
+    detect_p06_maternal_line_only,
+    detect_p07_anticipation,
+    detect_p08_branch_clustering,
+    detect_p09_cosegregation,
+    detect_p10_shared_variants,
+    detect_p11_discordance,
+    detect_p12_testing_gap,
+    detect_p13_conflict_propagation,
+    detect_p14_fragile_inference,
+    detect_p15_cohort_shift,
+    detect_p16_mendelian_inconsistency,
+)
+
+
+def run_all_detectors(
+    graph: PropertyGraph,
+    knowledge: KnowledgeLookup | None = None,
+    params: dict[str, Any] | None = None,
+) -> list[DetectedInsight]:
+    """Execute all 16 deterministic pattern detectors P01-P16."""
+    p = params or {}
+    out: list[DetectedInsight] = []
+    for detector in ALL_DETECTORS:
+        out.extend(detector(graph, knowledge, p))
+    return out
+
+
+def extract_planner_flags(insights: list[DetectedInsight], ledger: dict[str, Any]) -> dict[str, bool]:
+    """Derive deterministic planner conditional flags from active insights and ledger records (Part 7.4, 8.4)."""
+    active = {i.type for i in insights if i.status == "active"}
+    vars_list: list[dict[str, Any]] = ledger.get("variant_records", [])
+    inds_list: list[dict[str, Any]] = ledger.get("individuals", [])
+    by_gene_counts = Counter(
+        str(v.get("gene_symbol", "")) for v in vars_list if v.get("epistemic_state") == "VERIFIED_PRESENT"
+    )
+    chroms = {str(v.get("chromosome", "")).upper().removeprefix("CHR") for v in vars_list}
+    return {
+        "has_consanguinity": "P05" in active,
+        "has_male_to_male": "P03" in active,
+        "has_conflicts": "P13" in active or any(v.get("epistemic_state") == "CONFLICTING" for v in vars_list),
+        "has_untested": "P12" in active or any(v.get("epistemic_state") == "STRICT_UNKNOWN" for v in vars_list),
+        "has_ghost_nodes": any(bool(i.get("is_ghost", False)) for i in inds_list),
+        "x_non_par": "X" in chroms,
+        "mitochondrial": "MT" in chroms or "M" in chroms,
+        "het_proband_parents_absent": "P16" in active,
+        "two_het_recessive": any(c >= 2 for c in by_gene_counts.values()),
+    }
