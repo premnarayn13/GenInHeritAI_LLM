@@ -1,4 +1,4 @@
-﻿"""Category A (F001-F012): Intake, safety envelope, entity/intent classification, and planning."""
+"""Category A (F001-F012): Intake, safety envelope, entity/intent classification, and planning."""
 
 from __future__ import annotations
 
@@ -175,3 +175,38 @@ async def f009_rate_limit_and_budget(
     return {"budget_state": {"allowed": True, "budget_ms": budget_ms, "role": ctx.role}}
 
 
+async def f010_load_session_context(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, ALL_ROLES)
+    sc = dict_of(inputs, "session_context")
+    return {"loaded_session_context": sc}
+
+
+async def f011_request_clarification(
+    ctx: FnContext, params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, ALL_ROLES)
+    candidates = param_list(params, "candidates")
+    prompt = str(params.get("prompt") or "Could you clarify which relative or intent you mean?")
+    return {
+        "clarification": {
+            "prompt": prompt,
+            "chips": [str(c) for c in candidates],
+            "question_preview": str(inputs.get("question", ""))[:120],
+        }
+    }
+
+
+async def f012_plan_select_and_validate(
+    ctx: FnContext, params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, ALL_ROLES)
+    plan_hash = str(params.get("plan_hash") or "envelope")
+    return {
+        "validated_plan": {
+            "plan_hash": plan_hash,
+            "role": ctx.role,
+            "intent": str(dict_of(inputs, "intent").get("label", "T01")),
+        }
+    }
