@@ -256,3 +256,129 @@ def detect_p06_maternal_line_only(
     return []
 
 
+def _to_float(val: JsonValue) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    return None
+
+
+def detect_p07_anticipation(
+    graph: PropertyGraph, knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    onsets: dict[str, float] = {}
+    for e in graph.edges:
+        if e.edge_type == "HAS_PHENOTYPE":
+            age = _to_float(e.attrs.get("onset_age"))
+            if age is not None:
+                onsets[e.src] = age
+
+    pairs: list[tuple[str, str, float]] = []
+    for p, c, _ in _parent_edges(graph):
+        if p in onsets and c in onsets and onsets[c] < onsets[p]:
+            pairs.append((p, c, round(onsets[p] - onsets[c], 2)))
+
+    if len(pairs) < 3:
+        return [
+            DetectedInsight(
+                type="P07",
+                title="Anticipation signal",
+                strength=0.0,
+                status="insufficient_data",
+                details={"earlier_onset_pairs": len(pairs)},
+            )
+        ]
+    repeat_flag = False
+    if knowledge is not None:
+        for n in graph.nodes:
+            if n.node_type == "Variant":
+                gm = knowledge.gene_moi(str(n.attrs.get("gene", "")))
+                if gm and gm.is_repeat_gene:
+                    repeat_flag = True
+    mean_shift = sum(d for _, _, d in pairs) / len(pairs)
+    pairs_json: list[JsonValue] = [{"parent": p, "child": c, "delta_years": d} for p, c, d in pairs]
+    return [
+        DetectedInsight(
+            type="P07",
+            title=f"Earlier onset across {len(pairs)} parent-child pairs (mean -{mean_shift:.1f} yrs)",
+            strength=round(mean_shift, 2),
+            caveats=("Screen for ascertainment bias; label ANTICIPATION_SUSPECTED only for known repeat genes",),
+            details={"pairs": pairs_json, "repeat_gene": repeat_flag, "mean_shift_years": round(mean_shift, 2)},
+        )
+    ]
+
+
+def detect_p08_branch_clustering(
+    graph: PropertyGraph, _knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    inds = _individuals(graph)
+    affected = {iid for iid, a in inds.items() if a.get("affected_status") == "AFFECTED"}
+    if len(affected) < 3:
+        return [DetectedInsight(type="P08", title="Branch clustering", strength=0.0, status="insufficient_data")]
+
+    children_of: dict[str, list[str]] = {}
+    has_parent: set[str] = set()
+    for p, c, _ in _parent_edges(graph):
+        children_of.setdefault(p, []).append(c)
+        has_parent.add(c)
+    founders = sorted(set(inds) - has_parent)
+    best_founder = ""
+    best_prop = 0.0
+    for f in founders:
+        desc: set[str] = set()
+        q = deque([f])
+        while q:
+            cur = q.popleft()
+            if cur not in desc:
+                desc.add(cur)
+                q.extend(children_of.get(cur, []))
+        prop = len(desc & affected) / len(affected)
+        if prop > best_prop:
+            best_prop = prop
+            best_founder = f
+    if best_prop >= 0.75:
+        return [
+            DetectedInsight(
+                type="P08",
+                title=f"Phenotype clustered under founder branch {best_founder}",
+                strength=round(best_prop, 4),
+                entities=(best_founder,),
+                details={"branch_founder": best_founder, "proportion": round(best_prop, 4)},
+            )
+        ]
+    return []
+
+
+def detect_p09_cosegregation(
+    graph: PropertyGraph, _knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    inds = _individuals(graph)
+    carriers = _carrier_set(graph)
+    absent = _absent_set(graph)
+    concordant = sum(
+        1
+        for iid, attrs in inds.items()
+        if (iid in carriers and attrs.get("affected_status") == "AFFECTED")
+        or (iid in absent and attrs.get("affected_status") == "UNAFFECTED")
+    )
+    if concordant < 3:
+        return [
+            DetectedInsight(
+                type="P09",
+                title="Co-segregation",
+                strength=0.0,
+                status="insufficient_data",
+                details={"concordant": concordant},
+            )
+        ]
+    # Approximate LOD under complete linkage vs unlinked theta=0.5 (each meiosis adds log10(2) ~ 0.301)
+    lod = round(max(0, concordant - 1) * 0.301, 4)
+    return [
+        DetectedInsight(
+            type="P09",
+            title=f"Variant-phenotype co-segregation ({concordant} concordant relatives, approx LOD={lod})",
+            strength=lod,
+            details={"concordant_count": concordant, "lod": lod},
+        )
+    ]
+
+
