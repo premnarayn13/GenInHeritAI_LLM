@@ -382,3 +382,119 @@ def detect_p09_cosegregation(
     ]
 
 
+def detect_p10_shared_variants(
+    graph: PropertyGraph, _knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    carriers_by_var: dict[str, list[str]] = {}
+    for e in graph.edges:
+        if e.edge_type == "CARRIES" and e.attrs.get("state") == "VERIFIED_PRESENT":
+            carriers_by_var.setdefault(e.dst, []).append(e.src)
+    shared = {v: sorted(set(ps)) for v, ps in carriers_by_var.items() if len(set(ps)) >= 2}
+    if not shared:
+        return []
+    return [
+        DetectedInsight(
+            type="P10",
+            title=f"Shared normalised variant in {sum(len(v) for v in shared.values())} relatives",
+            strength=float(sum(len(v) for v in shared.values())),
+            evidence_ids=tuple(sorted(shared)),
+            details={"shared_variants": shared},
+        )
+    ]
+
+
+def detect_p11_discordance(
+    graph: PropertyGraph, _knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    inds = _individuals(graph)
+    carriers = _carrier_set(graph)
+    absent = _absent_set(graph)
+    discordant: list[str] = []
+    for iid, attrs in inds.items():
+        if iid in carriers and attrs.get("affected_status") == "UNAFFECTED":
+            discordant.append(f"{iid}:unaffected_carrier")
+        elif iid in absent and attrs.get("affected_status") == "AFFECTED":
+            discordant.append(f"{iid}:affected_noncarrier_phenocopy_candidate")
+    if not discordant:
+        return []
+    return [
+        DetectedInsight(
+            type="P11",
+            title=f"Genotype-phenotype discordance in {len(discordant)} relative(s)",
+            strength=float(len(discordant)),
+            caveats=("Consider reduced penetrance, age-dependent expression, or phenocopy",),
+            details={"discordant": discordant},
+        )
+    ]
+
+
+def detect_p12_testing_gap(
+    graph: PropertyGraph, _knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    inds = _individuals(graph)
+    tested_known = _carrier_set(graph) | _absent_set(graph)
+    untested = sorted(iid for iid in inds if iid not in tested_known)
+    if not untested:
+        return []
+    return [
+        DetectedInsight(
+            type="P12",
+            title=f"{len(untested)} untested (STRICT_UNKNOWN) relative(s) present",
+            strength=float(len(untested)),
+            entities=tuple(untested),
+            details={"untested_individuals": untested},
+        )
+    ]
+
+
+def detect_p13_conflict_propagation(
+    graph: PropertyGraph, _knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    contradictions = [(e.src, e.dst) for e in graph.edges if e.edge_type == "CONTRADICTS"]
+    if not contradictions:
+        return []
+    # BFS reachability from conflicting records
+    adj: dict[str, list[str]] = {}
+    for e in graph.edges:
+        adj.setdefault(e.dst, []).append(e.src)
+        adj.setdefault(e.src, []).append(e.dst)
+    seeds = {x for pair in contradictions for x in pair}
+    visited = set(seeds)
+    q = deque(seeds)
+    while q:
+        cur = q.popleft()
+        for nxt in adj.get(cur, []):
+            if nxt not in visited:
+                visited.add(nxt)
+                q.append(nxt)
+    return [
+        DetectedInsight(
+            type="P13",
+            title=f"Tier-1 conflict affects {len(visited)} connected graph node(s)",
+            strength=float(len(contradictions)),
+            evidence_ids=tuple(sorted(seeds)),
+            details={"affected_nodes": sorted(visited)},
+        )
+    ]
+
+
+def detect_p14_fragile_inference(
+    graph: PropertyGraph, _knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    fragile = [n.node_id for n in graph.nodes if n.node_type == "Individual" and n.attrs.get("is_ghost", False)] + [
+        e.src for e in graph.edges if e.edge_type == "CARRIES" and e.attrs.get("state") == "STRICT_UNKNOWN"
+    ]
+    fragile_sorted = sorted(set(fragile))
+    if not fragile_sorted:
+        return []
+    return [
+        DetectedInsight(
+            type="P14",
+            title=f"Inference spans {len(fragile_sorted)} STRICT_UNKNOWN or ghost node(s)",
+            strength=float(len(fragile_sorted)),
+            entities=tuple(fragile_sorted),
+            details={"fragile_nodes": fragile_sorted},
+        )
+    ]
+
+
