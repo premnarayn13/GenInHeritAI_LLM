@@ -124,3 +124,135 @@ def detect_p02_skipped_generation(
     ]
 
 
+def detect_p03_male_to_male(
+    graph: PropertyGraph, _knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    inds = _individuals(graph)
+    carriers = _carrier_set(graph)
+    hits: list[str] = []
+    for p, c, sub in _parent_edges(graph):
+        if (
+            sub == "NUCLEAR_FATHER"
+            and p in inds
+            and c in inds
+            and inds[c].get("sex") == "MALE"
+            and (inds[p].get("affected_status") == "AFFECTED" or p in carriers)
+            and (inds[c].get("affected_status") == "AFFECTED" or c in carriers)
+        ):
+            hits.append(f"{p}->{c}")
+    if not hits:
+        return []
+    return [
+        DetectedInsight(
+            type="P03",
+            title="Male-to-male transmission observed",
+            strength=float(len(hits)),
+            evidence_ids=tuple(hits),
+            caveats=("Excludes X-linked hypotheses unless non-paternity exists",),
+            details={"excludes": ["XLR", "XLD"], "pairs": hits},
+        )
+    ]
+
+
+def detect_p04_sex_bias(
+    graph: PropertyGraph, _knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    inds = _individuals(graph)
+    aff_m = sum(1 for a in inds.values() if a.get("affected_status") == "AFFECTED" and a.get("sex") == "MALE")
+    aff_f = sum(1 for a in inds.values() if a.get("affected_status") == "AFFECTED" and a.get("sex") == "FEMALE")
+    n = aff_m + aff_f
+    if n < 4:
+        return [
+            DetectedInsight(
+                type="P04",
+                title="Sex bias",
+                strength=0.0,
+                status="insufficient_data",
+                details={"affected_males": aff_m, "affected_females": aff_f},
+            )
+        ]
+    pval = float(binomtest(aff_m, n=n, p=0.5).pvalue)
+    return [
+        DetectedInsight(
+            type="P04",
+            title=f"Sex distribution across affected individuals (M={aff_m}, F={aff_f}, p={pval:.4f})",
+            strength=round(1.0 - pval, 4),
+            details={"affected_males": aff_m, "affected_females": aff_f, "p_value": pval},
+        )
+    ]
+
+
+def detect_p05_consanguinity_loop(
+    graph: PropertyGraph, _knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    parents_of: dict[str, list[str]] = {}
+    for p, c, _ in _parent_edges(graph):
+        parents_of.setdefault(c, []).append(p)
+
+    def _ancestors(node: str) -> set[str]:
+        anc: set[str] = set()
+        q = deque(parents_of.get(node, []))
+        while q:
+            cur = q.popleft()
+            if cur not in anc:
+                anc.add(cur)
+                q.extend(parents_of.get(cur, []))
+        return anc
+
+    loops: list[dict[str, JsonValue]] = []
+    loop_ancestors: list[str] = []
+    for e in graph.edges:
+        if e.edge_type == "PARTNER_OF":
+            shared = sorted(_ancestors(e.src) & _ancestors(e.dst))
+            if shared:
+                shared_json: list[JsonValue] = list(shared)
+                loops.append({"partner_a": e.src, "partner_b": e.dst, "shared_ancestors": shared_json})
+                loop_ancestors.extend(shared)
+    if not loops:
+        return []
+    loops_json: list[JsonValue] = list(loops)
+    return [
+        DetectedInsight(
+            type="P05",
+            title=f"Consanguinity loop detected across {len(loops)} couple(s)",
+            strength=float(len(loops)),
+            evidence_ids=tuple(loop_ancestors),
+            details={"loops": loops_json},
+        )
+    ]
+
+
+def detect_p06_maternal_line_only(
+    graph: PropertyGraph, _knowledge: KnowledgeLookup | None, _params: dict[str, Any]
+) -> list[DetectedInsight]:
+    inds = _individuals(graph)
+    carriers = _carrier_set(graph)
+    affected = {iid for iid, a in inds.items() if a.get("affected_status") == "AFFECTED"} | carriers
+    if len(affected) < 3:
+        return [
+            DetectedInsight(
+                type="P06",
+                title="Maternal-line only",
+                strength=0.0,
+                status="insufficient_data",
+                details={"affected_count": len(affected)},
+            )
+        ]
+    father_transmissions = any(
+        sub == "NUCLEAR_FATHER" and p in affected and c in affected for p, c, sub in _parent_edges(graph)
+    )
+    mother_transmissions = sum(
+        1 for p, c, sub in _parent_edges(graph) if sub == "NUCLEAR_MOTHER" and p in affected and c in affected
+    )
+    if mother_transmissions >= 2 and not father_transmissions:
+        return [
+            DetectedInsight(
+                type="P06",
+                title="Maternal-line only transmission pattern",
+                strength=float(mother_transmissions),
+                details={"maternal_transmissions": mother_transmissions},
+            )
+        ]
+    return []
+
+
