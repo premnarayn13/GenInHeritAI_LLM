@@ -113,3 +113,81 @@ async def f017_get_provenance_chain(
     return {"provenance_chain": [dict(e) for e in evs]}
 
 
+async def f018_list_untested_individuals(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CSP)
+    lv = ledger_dict(inputs)
+    tested_known: set[str] = set()
+    subtypes: dict[str, str] = {}
+    for vr in lv.get("variant_records", []):
+        iid = str(vr.get("individual_id", ""))
+        st = str(vr.get("epistemic_state", "STRICT_UNKNOWN"))
+        if st in ("VERIFIED_PRESENT", "VERIFIED_ABSENT"):
+            tested_known.add(iid)
+        elif iid:
+            subtypes[iid] = str(vr.get("unknown_subtype") or "NOT_TESTED")
+    untested = [
+        {
+            "individual_id": str(i.get("id", "")),
+            "pedigree_id": str(i.get("pedigree_id", i.get("id", ""))),
+            "unknown_subtype": subtypes.get(str(i.get("id", "")), "NOT_TESTED"),
+        }
+        for i in lv.get("individuals", [])
+        if not i.get("is_ghost") and str(i.get("id", "")) not in tested_known
+    ]
+    return json_out({"untested_individuals": untested})
+
+
+async def f019_list_ghost_nodes(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    ghosts = [
+        {"individual_id": str(i["id"]), "zero_inferential_weight": True}
+        for i in lv.get("individuals", [])
+        if i.get("is_ghost")
+    ]
+    return json_out({"ghost_nodes": ghosts})
+
+
+async def f020_get_epistemic_state(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CRSP)
+    lv = ledger_dict(inputs)
+    if ctx.role == "RESEARCHER":
+        counts: dict[str, int] = {}
+        for vr in lv.get("variant_records", []):
+            st = str(vr.get("epistemic_state", "STRICT_UNKNOWN"))
+            counts[st] = counts.get(st, 0) + 1
+        return json_out({"epistemic_states": {"summary_counts": counts}})
+    states = [
+        {
+            "individual_id": str(v.get("individual_id", "")),
+            "gene_symbol": str(v.get("gene_symbol", "")),
+            "epistemic_state": str(v.get("epistemic_state", "STRICT_UNKNOWN")),
+            "unknown_subtype": v.get("unknown_subtype"),
+        }
+        for v in lv.get("variant_records", [])
+    ]
+    return json_out({"epistemic_states": {"records": states}})
+
+
+async def f021_get_assay_scope(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    scopes = [
+        {
+            "evidence_id": str(e.get("id", "")),
+            "assay_type": str(e.get("assay_type", "UNKNOWN")),
+            "scope": e.get("assay_scope", {"min_vaf": 0.05, "cnv_capable": False}),
+        }
+        for e in lv.get("evidence_items", [])
+    ]
+    return json_out({"assay_scopes": scopes})
+
+
