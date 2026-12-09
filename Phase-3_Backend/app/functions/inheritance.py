@@ -1,4 +1,4 @@
-﻿"""Category E (F047-F060): Tier 1 biological reasoning wrappers
+"""Category E (F047-F060): Tier 1 biological reasoning wrappers
 (chromosome gate, ploidy, lattice, peeling, recurrence).
 """
 
@@ -314,3 +314,41 @@ async def f058_compound_het_phase_resolver(
     return {"compound_het_phase": {"phase_status": status, "variant_count": len(v_names)}}
 
 
+async def f059_cnv_apparent_homozygosity_check(
+    ctx: FnContext, _params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    return {
+        "apparent_homozygosity": {
+            "differential_ranking": ["MATERNAL_OR_PATERNAL_DELETION_CNV", "UNIPARENTAL_ISODISOMY", "NON_PATERNITY"],
+            "requires_cnv_capable_assay": True,
+        }
+    }
+
+
+async def f060_recurrence_risk_calculator(
+    ctx: FnContext, params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    from app.clients.models import LatticeResult, PeelResult
+
+    post_raw = dict_of(inputs, "posteriors")
+    lat_raw = dict_of(inputs, "lattice")
+    peel = PeelResult.model_validate(post_raw)
+    lat = LatticeResult.model_validate(lat_raw)
+    pl_raw = dict_of(inputs, "ploidy")
+    cc_raw = dict_of(inputs, "chromosome_class")
+    couple_param = params.get("couple")
+    couple = (
+        (str(couple_param[0]), str(couple_param[1]))
+        if isinstance(couple_param, list) and len(couple_param) == 2
+        else ("P1", "P2")
+    )
+    req = RecurrenceRequest(
+        couple=couple,
+        lattice=lat,
+        posteriors=peel,
+        ploidy_class=str(cc_raw.get("locus_class") or pl_raw.get("locus_class") or "AUTOSOME"),
+    )
+    res = await ctx.bie().recurrence(req)
+    return {"recurrence": res.model_dump(mode="json")}
