@@ -1,4 +1,4 @@
-﻿"""Category C (F025-F034): Pedigree graph, R1-R9 integrity, kinship, inbreeding, layout, subpedigree."""
+"""Category C (F025-F034): Pedigree graph, R1-R9 integrity, kinship, inbreeding, layout, subpedigree."""
 
 from __future__ import annotations
 
@@ -204,3 +204,93 @@ async def f031_detect_consanguinity_loops(
     )
 
 
+async def f032_verify_parentage_genomewide(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, C_ONLY)
+    lv = ledger_dict(inputs)
+    vars_list = list(lv.get("variant_records", []))
+    by_ind: dict[str, dict[str, str]] = {}
+    for v in vars_list:
+        by_ind.setdefault(str(v["individual_id"]), {})[str(v.get("locus_id", v.get("gene_symbol", "")))] = str(
+            v.get("epistemic_state", "STRICT_UNKNOWN")
+        )
+    mothers: dict[str, str] = {}
+    fathers: dict[str, str] = {}
+    for e in lv.get("genomic_edges", []):
+        if e.get("edge_type") == "NUCLEAR_MOTHER":
+            mothers[str(e["child_id"])] = str(e["parent_id"])
+        elif e.get("edge_type") == "NUCLEAR_FATHER":
+            fathers[str(e["child_id"])] = str(e["parent_id"])
+
+    trios: list[dict[str, JsonValue]] = []
+    for ind in lv.get("individuals", []):
+        cid = str(ind["id"])
+        m, f = mothers.get(cid), fathers.get(cid)
+        if not (m and f):
+            continue
+        disc = sum(
+            1
+            for loc, st in by_ind.get(cid, {}).items()
+            if st == "VERIFIED_PRESENT"
+            and by_ind.get(m, {}).get(loc) == "VERIFIED_ABSENT"
+            and by_ind.get(f, {}).get(loc) == "VERIFIED_ABSENT"
+        )
+        trios.append(
+            {
+                "child_id": cid,
+                "mother_id": m,
+                "father_id": f,
+                "mendelian_errors": disc,
+                "status": "FLAGGED" if disc else "VERIFIED",
+            }
+        )
+    return json_out({"parentage_status": {"trios": trios}})
+
+
+async def f033_resolve_twin_zygosity(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    groups: dict[str, list[str]] = {}
+    zyg_by_grp: dict[str, str] = {}
+    for ind in lv.get("individuals", []):
+        tg = ind.get("twin_group_id")
+        if tg:
+            groups.setdefault(str(tg), []).append(str(ind["id"]))
+            zyg_by_grp[str(tg)] = str(ind.get("twin_zygosity") or "UNKNOWN")
+    resolved = [
+        {
+            "twin_group_id": tg,
+            "members": sorted(mems),
+            "zygosity": zyg_by_grp[tg],
+            "independence_weight": 0.5 if zyg_by_grp[tg] == "MZ" else 1.0,
+        }
+        for tg, mems in sorted(groups.items())
+    ]
+    return json_out({"twin_zygosity": {"groups": resolved}})
+
+
+async def f034_extract_local_subpedigree(
+    ctx: FnContext, params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    max_nodes = min(24, param_int(params, "k", 24))
+    inds = list(lv.get("individuals", []))
+    proband_ids = [str(i["id"]) for i in inds if i.get("is_proband")]
+    focus = proband_ids[0] if proband_ids else (str(inds[0]["id"]) if inds else "")
+    kept_ids = [str(i["id"]) for i in inds[:max_nodes]]
+    if focus and focus not in kept_ids:
+        kept_ids = [focus, *kept_ids[: max_nodes - 1]]
+    return json_out(
+        {
+            "local_subpedigree": {
+                "focus_id": focus,
+                "individual_ids": kept_ids,
+                "bounded_count": len(kept_ids),
+                "max_allowed": 24,
+            }
+        }
+    )
