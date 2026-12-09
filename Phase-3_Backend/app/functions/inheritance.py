@@ -225,3 +225,92 @@ async def f054_de_novo_gate_check(
     return {"de_novo_gates": res.model_dump(mode="json")}
 
 
+async def f055_mosaicism_assessor(
+    ctx: FnContext, params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    vaf_raw = params.get("vaf")
+    vaf = float(vaf_raw) if isinstance(vaf_raw, (int, float)) else 0.5
+    somatic = vaf < 0.35
+    return {
+        "mosaicism_assessment": {
+            "vaf": vaf,
+            "somatic_mosaic_candidate": somatic,
+            "germline_mosaic_recurrence_floor": 0.01,
+            "note": "Low-VAF mosaicism or parental germline mosaicism considered",
+        }
+    }
+
+
+async def f056_upd_imprinting_assessor(
+    ctx: FnContext, params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    po = str(params.get("parent_of_origin") or "UNKNOWN")
+    return {
+        "upd_imprinting": {
+            "parent_of_origin": po,
+            "imprinting_hypotheses": ["MATERNAL_UPD", "PATERNAL_UPD", "IMPRINTING_DEFECT"],
+            "note": "Evaluate methylation and SNP-array isodisomy if apparent single-parent transmission",
+        }
+    }
+
+
+async def f057_mitochondrial_heteroplasmy_module(
+    ctx: FnContext, params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    het_raw = params.get("heteroplasmy")
+    het = float(het_raw) if isinstance(het_raw, (int, float)) else 0.5
+    return {
+        "mt_heteroplasmy": {
+            "heteroplasmy": het,
+            "transmission_mode": "MATERNAL_ONLY",
+            "paternal_transmission_risk": 0.0,
+            "maternal_offspring_bottleneck_note": (
+                "Maternal bottleneck leads to wide variable heteroplasmy in offspring"
+            ),
+        }
+    }
+
+
+async def f058_compound_het_phase_resolver(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    mothers: dict[str, str] = {}
+    fathers: dict[str, str] = {}
+    for e in lv.get("genomic_edges", []):
+        if e.get("edge_type") == "NUCLEAR_MOTHER":
+            mothers[str(e["child_id"])] = str(e["parent_id"])
+        elif e.get("edge_type") == "NUCLEAR_FATHER":
+            fathers[str(e["child_id"])] = str(e["parent_id"])
+    proband = next((str(i["id"]) for i in lv.get("individuals", []) if i.get("is_proband")), "")
+    by_ind: dict[str, list[dict[str, Any]]] = {}
+    for v in lv.get("variant_records", []):
+        by_ind.setdefault(str(v.get("individual_id", "")), []).append(v)
+
+    proband_vars = by_ind.get(proband, [])
+    m_present = {
+        v.get("hgvs_c")
+        for v in by_ind.get(mothers.get(proband, ""), [])
+        if v.get("epistemic_state") == "VERIFIED_PRESENT"
+    }
+    f_present = {
+        v.get("hgvs_c")
+        for v in by_ind.get(fathers.get(proband, ""), [])
+        if v.get("epistemic_state") == "VERIFIED_PRESENT"
+    }
+    v_names = {v.get("hgvs_c") for v in proband_vars if v.get("epistemic_state") == "VERIFIED_PRESENT"}
+    status = (
+        "CONFIRMED_TRANS"
+        if len(v_names) >= 2
+        and (v_names & m_present)
+        and (v_names & f_present)
+        and (v_names & m_present) != (v_names & f_present)
+        else "PHASE_UNKNOWN"
+    )
+    return {"compound_het_phase": {"phase_status": status, "variant_count": len(v_names)}}
+
+
