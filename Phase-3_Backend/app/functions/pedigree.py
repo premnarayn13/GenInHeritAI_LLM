@@ -136,3 +136,71 @@ async def f028_compute_inbreeding(
     }
 
 
+async def f029_relationship_path_finder(
+    ctx: FnContext, params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CSP)
+    lv = ledger_dict(inputs)
+    ent = dict_of(inputs, "entities")
+    people = [str(p) for p in ent.get("individuals", [])] if isinstance(ent.get("individuals"), list) else []
+    a = str(params.get("person_a") or (people[0] if len(people) >= 1 else ""))
+    b = str(params.get("person_b") or (people[1] if len(people) >= 2 else ""))
+    if not a or not b:
+        return {"relationship_paths": {"paths": [], "degree": None, "r": 0.0}}
+
+    adj: dict[str, list[str]] = {}
+    for e in lv.get("genomic_edges", []):
+        if e.get("edge_type") in ("NUCLEAR_MOTHER", "NUCLEAR_FATHER"):
+            p, c = str(e["parent_id"]), str(e["child_id"])
+            adj.setdefault(p, []).append(c)
+            adj.setdefault(c, []).append(p)
+    q = deque([(a, [a])])
+    seen = {a}
+    shortest: list[str] = []
+    while q:
+        cur, path = q.popleft()
+        if cur == b:
+            shortest = path
+            break
+        for nxt in adj.get(cur, []):
+            if nxt not in seen:
+                seen.add(nxt)
+                q.append((nxt, [*path, nxt]))
+    degree = max(0, len(shortest) - 1) if shortest else None
+    r_val = round(0.5**degree, 6) if degree is not None else 0.0
+    return json_out({"relationship_paths": {"paths": [shortest] if shortest else [], "degree": degree, "r": r_val}})
+
+
+async def f030_generation_layout(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CSP)
+    lv = ledger_dict(inputs)
+    spec = layout_pedigree(lv, simplified=(ctx.role == "PATIENT_MEDIATED"))
+    gens = {n.id: n.generation for n in spec.nodes}
+    return json_out(
+        {
+            "generation_layout": {
+                "generations": gens,
+                "node_count": len(spec.nodes),
+                "couple_count": len(spec.couples),
+                "max_generation": max(gens.values(), default=1),
+            }
+        }
+    )
+
+
+async def f031_detect_consanguinity_loops(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    spec = layout_pedigree(lv)
+    loops = [{"partner_a": c.partner_a, "partner_b": c.partner_b} for c in spec.couples if c.consanguineous]
+    return json_out(
+        {
+            "consanguinity_loops": {"has_consanguinity": bool(loops), "loops": loops},
+        }
+    )
+
+
