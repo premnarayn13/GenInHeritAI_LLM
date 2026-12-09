@@ -1,4 +1,4 @@
-﻿"""Category B (F013-F024): Family-scoped ledger reads, provenance, epistemic checks, conflicts, and MVC."""
+"""Category B (F013-F024): Family-scoped ledger reads, provenance, epistemic checks, conflicts, and MVC."""
 
 from __future__ import annotations
 
@@ -191,3 +191,57 @@ async def f021_get_assay_scope(
     return json_out({"assay_scopes": scopes})
 
 
+async def f022_get_conflicts(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    updated, issues, notes = detect_conflicts(list(lv.get("variant_records", [])))
+    explicit = [v for v in updated if v.get("epistemic_state") == "CONFLICTING"]
+    return json_out(
+        {
+            "conflicts": {
+                "true_conflicts": explicit,
+                "conflict_count": len(explicit),
+                "issue_codes": [i.code for i in issues],
+                "notation_resolved": notes,
+            }
+        }
+    )
+
+
+async def f023_get_family_version_history(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, C_ONLY)
+    lv = ledger_dict(inputs)
+    return {
+        "version_history": [
+            {
+                "version": int(lv.get("version", 1)),
+                "family_id": str(lv.get("family_id", "")),
+                "content_hash": str(dict_of(inputs, "family_context").get("content_hash", "")),
+            }
+        ]
+    }
+
+
+async def f024_verify_mvc_admissibility(
+    ctx: FnContext, params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    if not lv.get("individuals"):
+        raise FnError("E_DATA", "No individuals in family ledger")
+    issues = evaluate_mvc_gate(
+        list(lv.get("individuals", [])),
+        list(lv.get("evidence_items", [])),
+        list(lv.get("variant_records", [])),
+        MvcPolicy(
+            require_hgvs=bool(params.get("require_hgvs", True)),
+            require_zygosity=bool(params.get("require_zygosity", True)),
+            require_provenance=bool(params.get("require_provenance", True)),
+        ),
+    )
+    missing = [i.message for i in issues]
+    return json_out({"mvc_status": {"passed": not missing, "missing": missing, "needs_data": bool(missing)}})
