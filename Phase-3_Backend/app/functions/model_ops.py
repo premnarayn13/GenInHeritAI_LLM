@@ -1,4 +1,4 @@
-﻿"""Category F (F061-F068): Neural model operations (Tier 2), constrained decoding, self-verify & repair."""
+"""Category F (F061-F068): Neural model operations (Tier 2), constrained decoding, self-verify & repair."""
 
 from __future__ import annotations
 
@@ -98,3 +98,72 @@ async def f064_constrained_decode_masks(
     return json_out({"decode_masks": {"forbidden_tokens": forbidden, "blocked_modes": excluded}})
 
 
+async def f065_self_verify_audit(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    draft_raw = dict_of(inputs, "model_draft")
+    ded_raw = draft_raw.get("deduction")
+    ded = Deduction.model_validate(ded_raw) if isinstance(ded_raw, dict) else Deduction()
+    violations = await ctx.bie().validate_output(ded, lv)
+    return {
+        "audit_result": {
+            "passed": not violations,
+            "violation_count": len(violations),
+            "violations": [v.model_dump(mode="json") for v in violations],
+        }
+    }
+
+
+async def f066_repair_pass(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    """Tier 2 INFER: repair draft using deterministic Tier-1 overrides (Tier 1 always overwrites!)."""
+    check_role(ctx, CS)
+    draft_raw = dict_of(inputs, "model_draft")
+    audit_raw = dict_of(inputs, "audit_result")
+    lat_raw = dict_of(inputs, "lattice")
+    post_raw = dict_of(inputs, "posteriors")
+
+    draft = (
+        Draft.model_validate({k: v for k, v in draft_raw.items() if k != "degraded"})
+        if draft_raw
+        else Draft(deduction=Deduction())
+    )
+    violations = tuple(Violation.model_validate(v) for v in audit_raw.get("violations", []) if isinstance(v, dict))
+    overrides: dict[str, JsonValue] = {}
+    if lat_raw.get("hypotheses"):
+        overrides["hypotheses"] = lat_raw["hypotheses"]
+    if post_raw.get("posteriors"):
+        overrides["posteriors"] = post_raw["posteriors"]
+
+    repaired = await ctx.model().repair(
+        RepairRequest(draft=draft, violations=violations, deterministic_overrides=overrides)
+    )
+    # Enforce Tier 1 overwrite invariant regardless of model return
+    ded_dict: dict[str, Any] = repaired.deduction.model_dump(mode="json")
+    if lat_raw.get("hypotheses"):
+        ded_dict["hypotheses"] = lat_raw["hypotheses"]
+    if post_raw.get("posteriors"):
+        ded_dict["posteriors"] = post_raw["posteriors"]
+    return {"deduction": ded_dict}
+
+
+async def f067_confidence_calibrator(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lat = dict_of(inputs, "lattice")
+    margin = float(lat.get("margin", 0.0))
+    cal = round(min(0.99, max(0.05, 0.5 + 0.45 * margin)), 4)
+    return {"calibrated_confidence": {"confidence": cal, "lattice_margin": margin}}
+
+
+async def f068_model_selector(
+    ctx: FnContext, params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    target_ms = param_int(params, "latency_target_ms", 4000)
+    rung = "84M" if target_ms < 5000 else "248M"
+    return {"selected_model_rung": {"rung": rung, "latency_target_ms": target_ms}}
