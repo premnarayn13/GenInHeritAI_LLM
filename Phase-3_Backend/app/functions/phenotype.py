@@ -1,4 +1,4 @@
-﻿"""Category G (F069-F075): Longitudinal phenotypes, HPO similarity, own Kaplan-Meier curve, anticipation."""
+"""Category G (F069-F075): Longitudinal phenotypes, HPO similarity, own Kaplan-Meier curve, anticipation."""
 
 from __future__ import annotations
 
@@ -136,3 +136,73 @@ async def f071_hpo_semantic_similarity(
     return json_out({"hpo_similarity": {"jaccard": jaccard, "overlap": sorted(set_a & set_b)}})
 
 
+async def f072_kaplan_meier_penetrance_curve(
+    ctx: FnContext, params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CRS)
+    raw_obs = params.get("observations")
+    durations: list[float] = []
+    events: list[int] = []
+    if isinstance(raw_obs, list):
+        for o in raw_obs:
+            if isinstance(o, dict):
+                age_val = o.get("age")
+                if isinstance(age_val, (int, float)) and not isinstance(age_val, bool):
+                    durations.append(float(age_val))
+                    events.append(1 if o.get("affected", True) else 0)
+    else:
+        lv = ledger_dict(inputs)
+        for ph in lv.get("phenotype_observations", []):
+            onset_val = ph.get("onset_age")
+            if isinstance(onset_val, (int, float)) and not isinstance(onset_val, bool):
+                durations.append(float(onset_val))
+                events.append(0 if ph.get("epistemic_state") == "VERIFIED_ABSENT" else 1)
+    pts = kaplan_meier_estimator(durations, events)
+    return json_out({"km_curve": {"points": pts, "count": len(durations)}})
+
+
+async def f073_anticipation_detector(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    from app.intelligence.detectors import detect_p07_anticipation
+    from app.intelligence.graph import build_property_graph
+
+    pg = build_property_graph(lv, knowledge=ctx.knowledge())
+    res = detect_p07_anticipation(pg, ctx.knowledge(), {})
+    item = res[0]
+    label = (
+        "ANTICIPATION_SUSPECTED"
+        if item.status == "active" and item.details.get("repeat_gene")
+        else ("EARLIER_ONSET_OBSERVED" if item.status == "active" else "INSUFFICIENT_DATA")
+    )
+    return json_out({"anticipation_report": {"label": label, "details": item.details, "caveats": list(item.caveats)}})
+
+
+async def f074_phenocopy_assessor(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    inds = {str(i["id"]): i for i in lv.get("individuals", []) if "id" in i}
+    phenocopies = [
+        str(v["individual_id"])
+        for v in lv.get("variant_records", [])
+        if v.get("epistemic_state") == "VERIFIED_ABSENT"
+        and inds.get(str(v.get("individual_id", "")), {}).get("affected_status") == "AFFECTED"
+    ]
+    return json_out({"phenocopy_assessment": {"candidates": sorted(set(phenocopies)), "count": len(set(phenocopies))}})
+
+
+async def f075_expressivity_summarizer(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CRS)
+    lv = ledger_dict(inputs)
+    counts: dict[str, int] = {}
+    for ph in lv.get("phenotype_observations", []):
+        if ph.get("epistemic_state") != "VERIFIED_ABSENT":
+            lbl = str(ph.get("hpo_label") or ph.get("hpo_id", "unknown"))
+            counts[lbl] = counts.get(lbl, 0) + 1
+    return json_out({"expressivity_summary": {"feature_counts": counts, "total_observations": sum(counts.values())}})
