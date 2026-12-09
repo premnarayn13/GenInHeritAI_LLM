@@ -129,3 +129,99 @@ async def f050_moi_falsification_lattice(
     return {"lattice": res.model_dump(mode="json")}
 
 
+async def f051_genotype_peeling(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    graph = await ctx.bie().build_pedigree(lv)
+    from app.clients.models import LatticeResult
+
+    lat_raw = dict_of(inputs, "lattice")
+    lat = LatticeResult.model_validate(lat_raw)
+    req = PeelRequest(
+        graph=graph,
+        lattice=lat,
+        variant_records=tuple(lv.get("variant_records", [])),
+    )
+    peel = await ctx.bie().peel(req)
+    return {"posteriors": peel.model_dump(mode="json")}
+
+
+async def f052_obligate_carrier_finder(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    graph = await ctx.bie().build_pedigree(lv)
+    from app.clients.models import LatticeResult
+
+    lat = LatticeResult.model_validate(dict_of(inputs, "lattice"))
+    peel = await ctx.bie().peel(
+        PeelRequest(graph=graph, lattice=lat, variant_records=tuple(lv.get("variant_records", [])))
+    )
+    return {
+        "obligate_sets": {
+            "obligate_carriers": list(peel.obligate_carriers),
+            "obligate_non_carriers": list(peel.obligate_non_carriers),
+        }
+    }
+
+
+async def f053_penetrance_age_conditioner(
+    ctx: FnContext, params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    post = dict_of(inputs, "posteriors")
+    raw_age = params.get("age", 35.0)
+    age = float(raw_age) if isinstance(raw_age, (int, float)) else 35.0
+    curve = ctx.knowledge().penetrance(str(params.get("gene") or "BRCA1"), str(params.get("disease") or ""))
+    cum_pen = 0.5
+    if curve and curve.age_points:
+        cum_pen = curve.cumulative_penetrance[-1]
+        for pt, val in zip(curve.age_points, curve.cumulative_penetrance, strict=True):
+            if age <= pt:
+                cum_pen = val
+                break
+    adjusted: list[dict[str, JsonValue]] = []
+    for item in post.get("posteriors", []):
+        if isinstance(item, dict):
+            prior_carrier = float(item.get("exact", 0.5))
+            # Bayes conditioning for asymptomatic at age `age`: P(G|unaffected at age) = p*(1-pen)/(p*(1-pen)+(1-p))
+            denom = prior_carrier * (1.0 - cum_pen) + (1.0 - prior_carrier)
+            adj = (prior_carrier * (1.0 - cum_pen)) / denom if denom > 0 else prior_carrier
+            adjusted.append({**item, "age_conditioned_exact": round(adj, 6), "penetrance_at_age": cum_pen})
+    return json_out({"penetrance_adjusted": {"age": age, "penetrance_at_age": cum_pen, "posteriors": adjusted}})
+
+
+async def f054_de_novo_gate_check(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    vars_by_ind = {str(v["individual_id"]): v for v in lv.get("variant_records", []) if "individual_id" in v}
+    mothers: dict[str, str] = {}
+    fathers: dict[str, str] = {}
+    for e in lv.get("genomic_edges", []):
+        if e.get("edge_type") == "NUCLEAR_MOTHER":
+            mothers[str(e["child_id"])] = str(e["parent_id"])
+        elif e.get("edge_type") == "NUCLEAR_FATHER":
+            fathers[str(e["child_id"])] = str(e["parent_id"])
+
+    target = next((str(i["id"]) for i in lv.get("individuals", []) if i.get("is_proband")), "")
+    if not target and lv.get("individuals"):
+        target = str(lv["individuals"][0]["id"])
+    m_id, f_id = mothers.get(target), fathers.get(target)
+    child_v = vars_by_ind.get(target, {})
+    trio = TrioRecord(
+        child_id=target or "proband",
+        mother_id=m_id,
+        father_id=f_id,
+        child_zygosity=str(child_v.get("zygosity", "HET")),
+        mother_state=str(vars_by_ind.get(m_id or "", {}).get("epistemic_state", "STRICT_UNKNOWN")),
+        father_state=str(vars_by_ind.get(f_id or "", {}).get("epistemic_state", "STRICT_UNKNOWN")),
+    )
+    res = await ctx.bie().de_novo_gates(trio)
+    return {"de_novo_gates": res.model_dump(mode="json")}
+
+
