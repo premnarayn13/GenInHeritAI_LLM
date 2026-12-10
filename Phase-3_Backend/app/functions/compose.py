@@ -1,4 +1,4 @@
-﻿"""Category K (F099-F105): Role filter, narrator LLM/template, citations, uncertainty enforcer, export, audit."""
+"""Category K (F099-F105): Role filter, narrator LLM/template, citations, uncertainty enforcer, export, audit."""
 
 from __future__ import annotations
 
@@ -106,3 +106,82 @@ async def f102_citation_attacher(
     return json_out({"cited_payload": {**fp, "citations": citations}})
 
 
+async def f103_uncertainty_language_enforcer(
+    ctx: FnContext, params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CRSP)
+    cited = dict_of(inputs, "cited_payload")
+    text = str(
+        params.get("candidate_text")
+        or f"Findings may indicate listed pattern for v{cited.get('ledger_version', 1)}; unknown items remain untested."
+    )
+    lower = text.lower()
+    violations = [f"banned_phrase:{p}" for p in _BANNED_PHRASES if p in lower]
+    has_hedge = any(h in lower for h in _HEDGING_WORDS)
+    has_unknown = any(u in lower for u in _UNKNOWN_WORDS)
+    passed = not violations and has_hedge and has_unknown
+    return json_out(
+        {
+            "uncertainty_checked": {
+                "passed": passed,
+                "violations": violations,
+                "checked_text": text
+                if passed
+                else (
+                    f"Estimated analysis for ledger v{cited.get('ledger_version', 1)} suggests listed possibilities; "
+                    "untested individuals remain unknown."
+                ),
+                "fallback_applied": not passed,
+            }
+        }
+    )
+
+
+async def f104_export_fhir_report(
+    ctx: FnContext, params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    lv = ledger_dict(inputs)
+    fmt_raw = str(params.get("format") or "fhir")
+    fmt = fmt_raw if fmt_raw in ("json", "csv", "fhir") else "fhir"
+    bundle_in: dict[str, Any] = {
+        "run_id": ctx.run_id,
+        "ledger_version": int(lv.get("version", 1)),
+        "headline": f"GenInherit Report for {lv.get('family_id', 'family')}",
+        "verified": [],
+        "inferred": [],
+        "unknown": [],
+        "hypotheses": list(dict_of(inputs, "lattice").get("hypotheses") or []),
+    }
+    raw_bytes, media_type = export_format_bytes(
+        bundle_in,
+        fmt=fmt,  # type: ignore[arg-type]
+        ledger_snapshot=lv,
+        role=ctx.role,
+    )
+    return {
+        "export_bundle": {
+            "format": fmt,
+            "media_type": media_type,
+            "size_bytes": len(raw_bytes),
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        }
+    }
+
+
+async def f105_audit_logger(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CRSP)
+    fam_id = str(dict_of(inputs, "family_context").get("family_id") or "")
+    digest = hashlib.blake2b(
+        f"{ctx.run_id}:{ctx.role}:{fam_id}:{ctx.ledger_version}".encode(), digest_size=16
+    ).hexdigest()
+    return {
+        "audit_record": {
+            "run_id": ctx.run_id,
+            "role": ctx.role,
+            "ledger_version": ctx.ledger_version,
+            "digest": digest,
+        }
+    }
