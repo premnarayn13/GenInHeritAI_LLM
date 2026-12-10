@@ -1,4 +1,4 @@
-﻿"""Category J (F090-F098): Visual chart selector & declarative spec builders (Part 11)."""
+"""Category J (F090-F098): Visual chart selector & declarative spec builders (Part 11)."""
 
 from __future__ import annotations
 
@@ -105,3 +105,76 @@ async def f093_render_recurrence_chart(
     return {"visual_recurrence": spec.model_dump(mode="json")}
 
 
+async def f094_render_segregation_heatmap(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CRS)
+    lv = ledger_dict(inputs)
+    ind_ids = [str(i["id"]) for i in lv.get("individuals", []) if "id" in i]
+    markers: list[str] = sorted({str(v.get("gene_symbol", "VAR")) for v in lv.get("variant_records", [])})
+    state_by: dict[tuple[str, str], str] = {
+        (str(v["individual_id"]), str(v.get("gene_symbol", "VAR"))): str(v.get("epistemic_state", "STRICT_UNKNOWN"))
+        for v in lv.get("variant_records", [])
+        if "individual_id" in v
+    }
+    mat = [[state_by.get((iid, m), "STRICT_UNKNOWN") for m in markers] for iid in ind_ids]
+    spec = build_segregation_heatmap_spec(ind_ids, markers, mat)
+    return {"visual_segregation": spec.model_dump(mode="json")}
+
+
+async def f095_render_kinship_heatmap(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    km = dict_of(inputs, "kinship_matrix")
+    mat_dict = km.get("matrix") or {}
+    frac_dict = km.get("fractions") or {}
+    labels = sorted(mat_dict) if isinstance(mat_dict, dict) else []
+    num_mat = [[float(mat_dict[a].get(b, 0.0)) for b in labels] for a in labels]
+    fr_mat = [[str(frac_dict.get(a, {}).get(b, "0")) for b in labels] for a in labels]
+    spec = build_kinship_heatmap_spec(labels, num_mat, fr_mat)
+    return {"visual_kinship": spec.model_dump(mode="json")}
+
+
+async def f096_render_timeline(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CRSP)
+    raw = inputs.get("phenotype_events")
+    evs: list[dict[str, Any]] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                evs.append(
+                    {
+                        "date": str(item.get("date", "undated")),
+                        "entity": str(item.get("individual_id", "person")),
+                        "event": str(item.get("label") or item.get("hpo_id", "event")),
+                    }
+                )
+    spec = build_timeline_spec(evs)
+    return {"visual_timeline": spec.model_dump(mode="json")}
+
+
+async def f097_render_hypothesis_lattice(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CS)
+    hyps = list(dict_of(inputs, "lattice").get("hypotheses") or [])
+    spec = build_hypothesis_ranking_spec(hyps)
+    return {"visual_lattice": spec.model_dump(mode="json")}
+
+
+async def f098_render_reasoning_flow(
+    ctx: FnContext, _params: Mapping[str, JsonValue], inputs: Mapping[str, JsonValue]
+) -> dict[str, JsonValue]:
+    check_role(ctx, CSP)
+    lat = dict_of(inputs, "lattice")
+    steps: list[dict[str, Any]] = [
+        {"stage": "understand", "title": f"Intent {dict_of(inputs, 'intent').get('label', 'T01')}"},
+        {"stage": "evidence", "title": f"Ledger v{ctx.ledger_version}"},
+    ]
+    if lat.get("top_hypothesis"):
+        steps.append({"stage": "hypothesis", "title": f"Top candidate: {lat['top_hypothesis']}"})
+    spec = build_reasoning_flow_spec(steps, simplified=(ctx.role == "PATIENT_MEDIATED"))
+    return {"visual_flow": spec.model_dump(mode="json")}
