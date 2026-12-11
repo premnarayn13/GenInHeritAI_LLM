@@ -1,4 +1,4 @@
-﻿"""3-stage local intent classifier (Part 8.2): Rule layer + numpy JSON weights + arbitration."""
+"""3-stage local intent classifier (Part 8.2): Rule layer + numpy JSON weights + arbitration."""
 
 from __future__ import annotations
 
@@ -155,3 +155,124 @@ def split_multi_intent(question: str) -> list[str]:
     return parts[:2] if len(parts) > 1 else [question]
 
 
+class IntentClassifier:
+    """3-stage local classifier using JSON linear weights + numpy (no sklearn/pickle at runtime)."""
+
+    def __init__(self, weights_path: Path) -> None:
+        self._loaded = False
+        self._classes: list[str] = []
+        self._vocab: dict[str, int] = {}
+        self._idf: NDArray[np.float64] = np.array([], dtype=np.float64)
+        self._coef: NDArray[np.float64] = np.array([], dtype=np.float64)
+        self._intercept: NDArray[np.float64] = np.array([], dtype=np.float64)
+
+        if weights_path.exists():
+            data: dict[str, Any] = json.loads(weights_path.read_text(encoding="utf-8"))
+            self._classes = [str(c) for c in data["classes"]]
+            self._vocab = {str(k): int(v) for k, v in data["vocab"].items()}
+            self._idf = np.asarray(data["idf"], dtype=np.float64)
+            self._coef = np.asarray(data["coef"], dtype=np.float64)
+            self._intercept = np.asarray(data["intercept"], dtype=np.float64)
+            self._loaded = True
+
+    def _featurize(self, text: str) -> NDArray[np.float64]:
+        tokens = _TOKEN_RE.findall(text.lower())
+        ngrams = list(tokens) + [f"{tokens[i]} {tokens[i + 1]}" for i in range(len(tokens) - 1)]
+        counts = Counter(ng for ng in ngrams if ng in self._vocab)
+        vec = np.zeros(len(self._vocab), dtype=np.float64)
+        for term, cnt in counts.items():
+            idx = self._vocab[term]
+            tf = 1.0 + math.log(cnt)
+            vec[idx] = tf * self._idf[idx]
+        norm = float(np.linalg.norm(vec))
+        if norm > 0.0:
+            vec /= norm
+        return vec
+
+    def _predict_probs(self, text: str) -> dict[str, float]:
+        if not self._loaded:
+            return {Intent.T01.value: 0.5}
+        x = self._featurize(text)
+        logits = self._coef @ x + self._intercept
+        logits = logits - np.max(logits)
+        exp_l = np.exp(logits)
+        probs = exp_l / np.sum(exp_l)
+        return {cls: round(float(p), 6) for cls, p in zip(self._classes, probs, strict=True)}
+
+    def _rule_label(self, norm_text: str) -> str | None:
+        for intent_id, pat in _RULE_PATTERNS:
+            if pat.search(norm_text):
+                return intent_id
+        return None
+
+    def classify(self, question: str) -> IntentClassification:
+        norm = normalise_question(question)
+        rule = self._rule_label(norm)
+
+        if rule == "OUT_OF_SCOPE":
+            return IntentClassification(
+                primary_intent=Intent.OUT_OF_SCOPE,
+                confidence=0.99,
+                probabilities={"OUT_OF_SCOPE": 0.99},
+                out_of_scope=True,
+                rule_match="OUT_OF_SCOPE",
+                redirect_message=(
+                    "GenInherit provides genomic pedigree and variant decision support only, not clinical "
+                    "diagnosis, prescribing, or unrelated advice. Please consult a qualified clinician."
+                ),
+            )
+
+        probs = self._predict_probs(question)
+        sorted_items = sorted(probs.items(), key=lambda kv: -kv[1])
+        top1_label, top1_prob = sorted_items[0]
+
+        if top1_label == "OUT_OF_SCOPE" and top1_prob >= 0.70:
+            return IntentClassification(
+                primary_intent=Intent.OUT_OF_SCOPE,
+                confidence=top1_prob,
+                probabilities=probs,
+                out_of_scope=True,
+                rule_match=rule,
+                redirect_message=(
+                    "GenInherit provides genomic decision support only. Please consult a qualified clinician."
+                ),
+            )
+
+        if rule is not None and (rule == top1_label or top1_prob < 0.70):
+            final_label = rule
+            conf = max(top1_prob, 0.80) if rule == top1_label else 0.72
+            low_conf = False
+            clarify = False
+        elif top1_prob >= 0.70:
+            final_label = top1_label
+            conf = top1_prob
+            low_conf = False
+            clarify = False
+        elif top1_prob >= 0.45:
+            final_label = top1_label
+            conf = top1_prob
+            low_conf = True
+            clarify = False
+        else:
+            final_label = top1_label
+            conf = top1_prob
+            low_conf = True
+            clarify = True
+
+        sub_clauses = split_multi_intent(question)
+        sub_intents: list[Intent] = []
+        if len(sub_clauses) == 2:
+            c1 = self._rule_label(normalise_question(sub_clauses[0]))
+            c2 = self._rule_label(normalise_question(sub_clauses[1]))
+            if c1 and c2 and c1 != c2 and c1 != "OUT_OF_SCOPE" and c2 != "OUT_OF_SCOPE":
+                sub_intents = [Intent(c1), Intent(c2)]
+
+        return IntentClassification(
+            primary_intent=Intent(final_label),
+            sub_intents=tuple(sub_intents),
+            confidence=round(conf, 4),
+            probabilities=probs,
+            low_confidence=low_conf,
+            clarification_required=clarify,
+            rule_match=rule,
+        )
