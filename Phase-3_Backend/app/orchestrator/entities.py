@@ -238,3 +238,58 @@ def extract_entities(
     )
 
 
+def _resolve_relation_phrase(phrase: str, pedigree: dict[str, Any]) -> str | None:
+    inds = pedigree.get("individuals", [])
+    edges = pedigree.get("genomic_edges", [])
+    by_id = {str(i["id"]): i for i in inds}
+    proband = next((i for i in inds if i.get("is_proband")), inds[0] if inds else None)
+    if proband is None:
+        return None
+    if phrase == "proband":
+        return str(proband.get("pedigree_id", proband["id"]))
+
+    mothers: dict[str, str] = {}
+    fathers: dict[str, str] = {}
+    for e in edges:
+        if e.get("edge_type") == "NUCLEAR_MOTHER":
+            mothers[str(e["child_id"])] = str(e["parent_id"])
+        elif e.get("edge_type") == "NUCLEAR_FATHER":
+            fathers[str(e["child_id"])] = str(e["parent_id"])
+
+    pid = str(proband["id"])
+    if phrase in ("mother", "mom") and pid in mothers and mothers[pid] in by_id:
+        m = by_id[mothers[pid]]
+        return str(m.get("pedigree_id", m["id"]))
+    if phrase in ("father", "dad") and pid in fathers and fathers[pid] in by_id:
+        f = by_id[fathers[pid]]
+        return str(f.get("pedigree_id", f["id"]))
+
+    def _siblings(person_id: str, sex: str) -> list[str]:
+        m_id = mothers.get(person_id)
+        f_id = fathers.get(person_id)
+        if not m_id and not f_id:
+            return []
+        out: list[str] = []
+        for other in inds:
+            oid = str(other["id"])
+            if oid == person_id or other.get("sex") != sex:
+                continue
+            if (m_id and mothers.get(oid) == m_id) or (f_id and fathers.get(oid) == f_id):
+                out.append(str(other.get("pedigree_id", oid)))
+        return out
+
+    if phrase == "maternal uncle" and pid in mothers:
+        matches = _siblings(mothers[pid], "MALE")
+        return matches[0] if len(matches) == 1 else None
+    if phrase == "paternal grandfather" and pid in fathers and fathers[pid] in fathers:
+        gf = by_id.get(fathers[fathers[pid]])
+        return str(gf.get("pedigree_id", gf["id"])) if gf else None
+    if phrase == "brother":
+        matches = _siblings(pid, "MALE")
+        return matches[0] if len(matches) == 1 else None
+    if phrase == "sister":
+        matches = _siblings(pid, "FEMALE")
+        return matches[0] if len(matches) == 1 else None
+    return None
+
+
