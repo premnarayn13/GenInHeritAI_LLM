@@ -1,4 +1,4 @@
-﻿"""Run lifecycle state machine (Part 2.3) and shared domain enumerations/models."""
+"""Run lifecycle state machine (Part 2.3) and shared domain enumerations/models."""
 
 from __future__ import annotations
 
@@ -91,3 +91,70 @@ def validate_transition(current: RunStatus, target: RunStatus) -> RunStatus:
     return target
 
 
+class EpistemicState(StrEnum):
+    VERIFIED_PRESENT = "VERIFIED_PRESENT"
+    VERIFIED_ABSENT = "VERIFIED_ABSENT"
+    CONFLICTING = "CONFLICTING"
+    STRICT_UNKNOWN = "STRICT_UNKNOWN"
+
+
+class UnknownSubtype(StrEnum):
+    UNTESTED_LIVING = "UNTESTED_LIVING"
+    UNTESTED_DECEASED = "UNTESTED_DECEASED"
+    NONINFORMATIVE_ASSAY = "NONINFORMATIVE_ASSAY"
+    LOW_QUALITY = "LOW_QUALITY"
+    ANECDOTAL_ONLY = "ANECDOTAL_ONLY"
+
+
+class EvidenceTier(StrEnum):
+    T1 = "T1"
+    T2 = "T2"
+    T3 = "T3"
+    T4 = "T4"
+    T5 = "T5"
+
+
+class EdgeType(StrEnum):
+    NUCLEAR_FATHER = "NUCLEAR_FATHER"
+    NUCLEAR_MOTHER = "NUCLEAR_MOTHER"
+    MITO_DONOR = "MITO_DONOR"
+    GESTATIONAL_CARRIER = "GESTATIONAL_CARRIER"
+    SOCIAL_PARENT = "SOCIAL_PARENT"
+    ASSUMED_PARENT = "ASSUMED_PARENT"
+
+
+class ClaimRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    id: str
+    text: str
+    kind: str  # observed | inferred | unknown
+    evidence_ids: tuple[str, ...] = ()
+    confidence_value: float = Field(ge=0.0, le=1.0)
+    confidence_basis: str = ""
+
+
+class AnswerBundle(BaseModel):
+    """AnswerBundle schema per Part 4.3."""
+
+    model_config = ConfigDict(frozen=True)
+
+    run_id: str
+    status: str
+    intent: str
+    role: str
+    plan_hash: str
+    ledger_version: int
+    headline: str
+    narrative: list[dict[str, JsonValue]] = Field(default_factory=list)
+    claims: list[dict[str, JsonValue]] = Field(default_factory=list)
+    verified: list[dict[str, JsonValue]] = Field(default_factory=list)
+    inferred: list[dict[str, JsonValue]] = Field(default_factory=list)
+    unknown: list[dict[str, JsonValue]] = Field(default_factory=list)
+    hypotheses: list[dict[str, JsonValue]] = Field(default_factory=list)
+    recommended_tests: list[dict[str, JsonValue]] = Field(default_factory=list)
+    visuals: list[dict[str, JsonValue]] = Field(default_factory=list, max_length=3)
+    insights: list[str] = Field(default_factory=list)
+    caveats: list[str] = Field(default_factory=list)
+    citations: list[dict[str, JsonValue]] = Field(default_factory=list)
+    disclaimer: str = "Decision support for qualified professionals; not a diagnostic device."
+    exports: tuple[str, ...] = ("fhir", "json", "csv")
