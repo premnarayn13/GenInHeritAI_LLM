@@ -1,4 +1,4 @@
-﻿"""Deterministic entity extraction (F004) and follow-up resolution (Part 6.2 & 8.3)."""
+"""Deterministic entity extraction (F004) and follow-up resolution (Part 6.2 & 8.3)."""
 
 from __future__ import annotations
 
@@ -293,3 +293,157 @@ def _resolve_relation_phrase(phrase: str, pedigree: dict[str, Any]) -> str | Non
     return None
 
 
+class SessionEntityState(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    slot_kind: str  # person | gene | variant | phenotype | locus | hypothesis
+    entity_ref: str
+    last_turn_seq: int
+    salience: float
+    sex: str = "UNKNOWN"
+
+
+_PRONOUN_SEX: dict[str, str] = {
+    "he": "MALE",
+    "him": "MALE",
+    "his": "MALE",
+    "she": "FEMALE",
+    "her": "FEMALE",
+    "hers": "FEMALE",
+}
+
+
+def update_salience(
+    prior: list[SessionEntityState],
+    mentioned: dict[str, list[str]],
+    *,
+    turn_seq: int,
+    sex_by_person: dict[str, str] | None = None,
+) -> list[SessionEntityState]:
+    """Update salience scores: +1.0 for mentioned entities, *0.8 decay otherwise, prune < 0.05 (Part 6.2)."""
+    sex_map = sex_by_person or {}
+    updated: dict[tuple[str, str], SessionEntityState] = {}
+    for item in prior:
+        new_sal = item.salience * 0.8
+        updated[(item.slot_kind, item.entity_ref)] = SessionEntityState(
+            slot_kind=item.slot_kind,
+            entity_ref=item.entity_ref,
+            last_turn_seq=item.last_turn_seq,
+            salience=new_sal,
+            sex=item.sex,
+        )
+
+    for kind, refs in mentioned.items():
+        for ref in refs:
+            key = (kind, ref)
+            prev_sal = updated[key].salience if key in updated else 0.0
+            updated[key] = SessionEntityState(
+                slot_kind=kind,
+                entity_ref=ref,
+                last_turn_seq=turn_seq,
+                salience=round(prev_sal + 1.0, 4),
+                sex=sex_map.get(ref, updated[key].sex if key in updated else "UNKNOWN"),
+            )
+
+    kept = [s for s in updated.values() if s.salience >= 0.05]
+    kept.sort(key=lambda s: (-s.salience, s.slot_kind, s.entity_ref))
+    return kept
+
+
+def resolve_followup(
+    question: str,
+    extracted: ExtractedEntities,
+    memory: list[SessionEntityState],
+    *,
+    previous_intent: str | None = None,
+    previous_slots: dict[str, Any] | None = None,
+    current_intent: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, str]], bool]:
+    """Resolve follow-up pronouns, demonstratives, ellipsis, and comparisons (Part 6.2 rules 1-5)."""
+    lower = unicodedata.normalize("NFKC", question).lower().strip()
+    resolutions: list[dict[str, str]] = []
+    needs_clarification = False
+
+    resolved: dict[str, Any] = {
+        "individuals": list(extracted.individuals),
+        "genes": list(extracted.genes),
+        "variants": list(extracted.variants),
+        "hpo_ids": list(extracted.hpo_ids),
+        "intent_override": None,
+    }
+
+    # Rule 1: Explicit mention wins
+    if extracted.individuals:
+        resolutions.append(
+            {"rule": "rule1_explicit_id", "slot": "person", "resolved_to": ",".join(extracted.individuals)}
+        )
+
+    # Rule 2: Pronouns & demonstratives
+    if not resolved["individuals"]:
+        for pron, req_sex in _PRONOUN_SEX.items():
+            if re.search(rf"\b{pron}\b", lower):
+                cands = [
+                    m
+                    for m in memory
+                    if m.slot_kind == "person" and m.salience >= 0.30 and (m.sex == req_sex or m.sex == "UNKNOWN")
+                ]
+                if len(cands) == 1 or (len(cands) > 1 and cands[0].salience - cands[1].salience >= 0.25):
+                    resolved["individuals"] = [cands[0].entity_ref]
+                    resolutions.append(
+                        {"rule": "rule2_pronoun_sex", "slot": "person", "resolved_to": cands[0].entity_ref}
+                    )
+                else:
+                    needs_clarification = True
+                break
+        if not resolved["individuals"] and re.search(r"\b(they|this person)\b", lower):
+            cands = [m for m in memory if m.slot_kind == "person" and m.salience >= 0.30]
+            if len(cands) >= 1 and (len(cands) == 1 or cands[0].salience > cands[1].salience):
+                resolved["individuals"] = [cands[0].entity_ref]
+                resolutions.append(
+                    {"rule": "rule2_demonstrative_person", "slot": "person", "resolved_to": cands[0].entity_ref}
+                )
+            elif len(cands) > 1:
+                needs_clarification = True
+
+    if not resolved["variants"] and re.search(r"\b(that variant|the same variant|this variant)\b", lower):
+        vcands = [m for m in memory if m.slot_kind == "variant" and m.salience >= 0.20]
+        if vcands:
+            resolved["variants"] = [vcands[0].entity_ref]
+            resolutions.append(
+                {"rule": "rule2_demonstrative_variant", "slot": "variant", "resolved_to": vcands[0].entity_ref}
+            )
+
+    if not resolved["genes"] and re.search(r"\b(the same gene|that gene|this gene)\b", lower):
+        gcands = [m for m in memory if m.slot_kind == "gene" and m.salience >= 0.20]
+        if gcands:
+            resolved["genes"] = [gcands[0].entity_ref]
+            resolutions.append(
+                {"rule": "rule2_demonstrative_gene", "slot": "gene", "resolved_to": gcands[0].entity_ref}
+            )
+
+    # Rule 3: Ellipsis ("what about II-3?", "and for the mother?")
+    if re.match(r"^(what about|how about|and for|and)\b", lower) and previous_intent:
+        resolved["intent_override"] = previous_intent
+        prev = previous_slots or {}
+        if not resolved["genes"] and prev.get("genes"):
+            resolved["genes"] = list(prev["genes"])
+        if not resolved["variants"] and prev.get("variants"):
+            resolved["variants"] = list(prev["variants"])
+        resolutions.append({"rule": "rule3_ellipsis", "slot": "intent", "resolved_to": previous_intent})
+
+    # Rule 4: "compare with before" binds previous primary entity and locus
+    if "compare with before" in lower and previous_slots:
+        resolved["intent_override"] = "T09"
+        for k in ("individuals", "genes", "variants"):
+            if not resolved[k] and previous_slots.get(k):
+                resolved[k] = list(previous_slots[k])
+        resolutions.append({"rule": "rule4_compare_with_before", "slot": "scope", "resolved_to": "prior_run"})
+
+    # Inherit gene/variant silently if omitted in direct follow-up question mentioning an entity
+    if not resolved["genes"] and memory:
+        top_g = next((m for m in memory if m.slot_kind == "gene" and m.salience >= 0.50), None)
+        if top_g and (resolved["individuals"] or current_intent in ("T03", "T04", "T05")):
+            resolved["genes"] = [top_g.entity_ref]
+            resolutions.append({"rule": "salience_gene_carryover", "slot": "gene", "resolved_to": top_g.entity_ref})
+
+    return resolved, resolutions, needs_clarification
