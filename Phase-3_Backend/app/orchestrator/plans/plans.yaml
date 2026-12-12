@@ -1,0 +1,142 @@
+base_plans:
+  T01:
+    required: [F014, F020, F017]
+    optional: [F021, F091, F016, F013, F088]
+  T02:
+    required: [F076, F077, F091]
+    optional: [F018, F019, F094, F078, F075]
+  T03:
+    required: [F050, F051, F063, F065]
+    optional: [F054, F058, F056, F057, F059, F084, F091, F097, F098]
+  T04:
+    required: [F050, F017, F098]
+    optional: [F063, F065, F022, F091, F044]
+  T05:
+    required: [F060, F051, F053]
+    optional: [F093, F072, F028, F084, F063]
+  T06:
+    required: [F028]
+    optional: [F029, F095, F092, F049, F051, F053]
+  T07:
+    required: [F076]
+    optional: [F039, F040, F041, F042, F082, F094]
+  T08:
+    required: [F077, F090]
+    optional: [F079, F080, F093, F096, F078]
+  T09:
+    required: [F014, F071]
+    optional: [F094, F044, F081, F091, F075]
+  T10:
+    required: [F024, F022, F026]
+    optional: [F032, F038, F021, F018, F074]
+  T11:
+    required: [F084, F085]
+    optional: [F086, F088, F083, F087, F098]
+  T12:
+    required: [F089, F050, F063]
+    optional: [F065, F091, F097, F098]
+
+conditionals:
+  - id: C01
+    flag: x_non_par
+    require: [F047, F048]
+    promote: [F050]
+    reason: "Locus lies on X non-PAR; resolve chromosome class and sex-linked ploidy first"
+  - id: C02
+    flag: has_consanguinity
+    add: [F031, F028]
+    promote: [F027]
+    reason: "Family pedigree shows consanguinity or shared ancestor loops"
+  - id: C03
+    flag: has_untested
+    add: [F018]
+    promote: [F051, F084]
+    reason: "Relevant relatives have STRICT_UNKNOWN status, so carrier posteriors are estimated"
+  - id: C04
+    flag: homology_risk_gene
+    add: [F038]
+    reason: "Gene sits in a pseudogene/segmental-duplication region requiring homology guard"
+  - id: C05
+    flag: repeat_gene
+    add: [F045]
+    promote: [F073]
+    reason: "Variant locus is a repeat-expansion gene requiring repeat threshold analysis"
+  - id: C06
+    flag: imprinted_locus
+    add: [F056]
+    reason: "Locus is maternally/paternally imprinted; evaluate UPD and imprinting"
+  - id: C07
+    flag: mitochondrial
+    add: [F057]
+    remove: [F049]
+    reason: "Variant is mitochondrial; heteroplasmy replaces diploid Mendelian ratios"
+  - id: C08
+    flag: het_proband_parents_absent
+    add: [F054, F055, F032]
+    reason: "Proband is heterozygous while both parents are verified absent; check de novo gates and mosaicism"
+  - id: C09
+    flag: hom_proband_one_carrier_parent
+    add: [F059, F056, F032]
+    reason: "Proband is homozygous with single carrier parent; screen hidden CNV deletion and UPD"
+  - id: C10
+    flag: two_het_recessive
+    add: [F058]
+    reason: "Two heterozygous variants in a recessive gene require cis/trans phase resolution"
+  - id: C11
+    flag: has_conflicts
+    add: [F022]
+    reason: "Conflicting Tier-1 records detected in scope; surface and classify conflicts"
+  - id: C12
+    flag: has_ghost_nodes
+    add: [F019]
+    reason: "Anecdotal ghost relatives present; annotate with zero inferential weight"
+  - id: C13
+    flag: age_dependent_phenotype
+    add: [F053, F072]
+    reason: "Phenotype shows age-dependent penetrance; apply survival/penetrance conditioning"
+  - id: C14
+    flag: want_chart
+    add: [F090, F091]
+    reason: "User requested visual representation; select and render chart specification"
+  - id: C15
+    flag: want_export
+    add: [F104]
+    reason: "User requested clinical report export"
+  - id: C16
+    flag: deep_mode
+    add: [F044, F097]
+    reason: "Deep analysis mode enabled; attach quantitative segregation LR and lattice spec"
+  - id: C17
+    flag: mvc_failed
+    stop_after: F024
+    reason: "Minimum clinical admissibility (MVC) failed; return NEEDS_DATA"
+
+role_overlays:
+  CLINICIAN:
+    add_by_intent:
+      T03: [F084]
+      T05: [F084]
+      T10: [F084]
+      T11: [F088]
+    remove: []
+  RESEARCHER:
+    add_by_intent:
+      T07: [F079, F080]
+      T08: [F079, F080]
+      T09: [F079, F080, F081]
+    remove: [F091, F069, F016, F018]
+    topup: [F076, F077, F078, F035, F039, F040, F041, F042, F044, F049, F071, F072, F075, F079, F080, F082, F090, F092, F093, F094, F096]
+  STUDENT:
+    add_by_intent:
+      T03: [F089]
+      T04: [F089]
+      T05: [F088]
+      T12: [F089]
+    always_add: [F098]
+    remove: [F087, F083, F086]
+    topup: [F014, F020, F025, F049, F050, F051, F084, F088, F089, F090, F091, F098]
+  PATIENT_MEDIATED:
+    always_add: [F088, F091]
+    remove: [F039, F040, F082, F087, F083, F072, F097]
+    topup: [F014, F016, F017, F018, F020, F088, F090, F091, F093, F096, F098]
+
