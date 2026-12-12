@@ -1,4 +1,4 @@
-﻿"""Generate >= 200 varied labelled questions per intent (T01-T12 + OUT_OF_SCOPE) across 4 role styles."""
+"""Generate >= 200 varied labelled questions per intent (T01-T12 + OUT_OF_SCOPE) across 4 role styles."""
 
 from __future__ import annotations
 
@@ -197,3 +197,37 @@ _MOIS = ("autosomal recessive", "X-linked recessive", "mitochondrial", "autosoma
 _ROLE_PREFIXES = ("", "Clinician query: ", "Research check: ", "Study question: ", "Patient family question: ")
 
 
+def build_intent_dataset(*, per_intent: int = 210, seed: int = 42) -> list[tuple[str, str]]:
+    """Build deterministic balanced synthetic dataset with at least 200 samples per intent."""
+    rng = random.Random(seed)  # noqa: S311 - deterministic offline dataset generation tool
+    samples: list[tuple[str, str]] = []
+    for intent, templates in INTENT_TEMPLATES.items():
+        for i in range(per_intent):
+            tmpl = templates[i % len(templates)]
+            p1, p2 = rng.sample(_PEOPLE, 2)
+            text = tmpl.format(
+                person=p1,
+                person2=p2,
+                gene=rng.choice(_GENES),
+                variant=rng.choice(_VARIANTS),
+                phenotype=rng.choice(_PHENOS),
+                moi=rng.choice(_MOIS),
+                age=rng.choice(("25", "38", "50", "65", "70")),
+            )
+            prefix = _ROLE_PREFIXES[i % len(_ROLE_PREFIXES)]
+            samples.append((f"{prefix}{text}".strip(), intent))
+    return samples
+
+
+def main() -> None:
+    out_path = Path("data/intent_dataset.jsonl")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    rows = build_intent_dataset(per_intent=210, seed=42)
+    with out_path.open("w", encoding="utf-8") as fh:
+        for text, label in rows:
+            fh.write(json.dumps({"text": text, "intent": label}) + "\n")
+    print(f"Wrote {len(rows)} intent samples to {out_path}")
+
+
+if __name__ == "__main__":
+    main()
