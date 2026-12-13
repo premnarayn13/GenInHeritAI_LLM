@@ -1,4 +1,4 @@
-﻿"""Full 105-function Registry wiring F001-F105 with exact Appendix A contracts & Pillar 3 trace titles."""
+"""Full 105-function Registry wiring F001-F105 with exact Appendix A contracts & Pillar 3 trace titles."""
 
 from __future__ import annotations
 
@@ -1175,4 +1175,135 @@ _CATALOG: tuple[_FnDef, ...] = (
         category="viz",
     ),
     # Category K: Narration, Safety Output, Export, Audit (F099-F105)
-]
+    _FnDef(
+        "F099",
+        "role_policy_filter",
+        Op.VERIFY,
+        "CRSP",
+        ("intent", "ledger_view"),
+        ("filtered_payload",),
+        "Applying your view permissions",
+        compose.f099_role_policy_filter,
+        envelope=True,
+        category="compose",
+    ),
+    _FnDef(
+        "F100",
+        "narrator_llm_deidentified",
+        Op.COMPOSE,
+        "CRSP",
+        ("deidentified_payload",),
+        ("narrator_text",),
+        "Writing the explanation",
+        compose.f100_narrator_llm_deidentified,
+        degradable=True,
+        timeout_ms=20000,
+        cacheable=False,
+        category="compose",
+    ),
+    _FnDef(
+        "F101",
+        "template_narrator",
+        Op.COMPOSE,
+        "CRSP",
+        ("filtered_payload",),
+        ("template_text",),
+        "Writing the explanation",
+        compose.f101_template_narrator,
+        category="compose",
+    ),
+    _FnDef(
+        "F102",
+        "citation_attacher",
+        Op.VERIFY,
+        "CRSP",
+        ("filtered_payload",),
+        ("cited_payload",),
+        "Attaching sources to each statement",
+        compose.f102_citation_attacher,
+        envelope=True,
+        category="compose",
+    ),
+    _FnDef(
+        "F103",
+        "uncertainty_language_enforcer",
+        Op.VERIFY,
+        "CRSP",
+        ("cited_payload",),
+        ("uncertainty_checked",),
+        "Checking the wording matches the certainty",
+        compose.f103_uncertainty_language_enforcer,
+        envelope=True,
+        category="compose",
+    ),
+    _FnDef(
+        "F104",
+        "export_fhir_report",
+        Op.COMPOSE,
+        "CS",
+        ("ledger_view",),
+        ("export_bundle",),
+        "Preparing the report",
+        compose.f104_export_fhir_report,
+        category="compose",
+    ),
+    _FnDef(
+        "F105",
+        "audit_logger",
+        Op.VERIFY,
+        "CRSP",
+        ("intent", "ledger_view"),
+        ("audit_record",),
+        "Recording this analysis in the audit log",
+        compose.f105_audit_logger,
+        envelope=True,
+        cacheable=False,
+        category="compose",
+    ),
+)
+
+
+def _adapt_handler(
+    fn: HandlerFn,
+) -> Callable[[RunContext, Mapping[str, JsonValue], Mapping[str, JsonValue]], Awaitable[dict[str, JsonValue]]]:
+    async def _wrapped(
+        ctx: RunContext,
+        params: Mapping[str, JsonValue],
+        inputs: Mapping[str, JsonValue],
+    ) -> dict[str, JsonValue]:
+        fctx = FnContext(
+            run_id=ctx.run_id,
+            role=ctx.role.value,
+            ledger_version=ctx.ledger_version,
+            services=ctx.services,
+        )
+        try:
+            return await fn(fctx, params, inputs)
+        except FnError as exc:
+            raise FunctionError(exc.code, str(exc)) from exc
+
+    return _wrapped
+
+
+def build_full_registry() -> Registry:
+    """Build, populate, and validate the complete 105-function Registry (F001-F105)."""
+    reg = Registry()
+    for item in _CATALOG:
+        spec = FunctionSpec(
+            id=item.fid,
+            name=item.name,
+            op=item.op,
+            roles=_roles(item.role_code),
+            requires=item.requires,
+            provides=item.provides,
+            timeout_ms=item.timeout_ms,
+            cacheable=item.cacheable,
+            degradable=item.degradable,
+            envelope=item.envelope,
+            trace_title=item.trace_title,
+            category=item.category,
+            visible=item.visible,
+        )
+        reg.register(spec, _adapt_handler(item.handler))
+    reg.validate(INITIAL_BLACKBOARD_KEYS)
+    return reg
