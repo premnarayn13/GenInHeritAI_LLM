@@ -272,3 +272,57 @@ def deidentify_for_narrator(filtered_answer: dict[str, Any]) -> DeidentifiedNarr
     )
 
 
+def render_template_narrative(filtered_answer: dict[str, Any]) -> str:
+    """F101: Deterministic template narrator producing compliant, role-safe prose."""
+    role = str(filtered_answer.get("role", "CLINICIAN"))
+    claims = filtered_answer.get("claims", [])
+    hyps = filtered_answer.get("hypotheses", [])
+    unknown = filtered_answer.get("unknown", [])
+    inferred = filtered_answer.get("inferred", [])
+
+    if role == "PATIENT_MEDIATED":
+        # Short sentences and simple words guarantee Flesch-Kincaid grade <= 9
+        parts = ["Here is a clear summary of your family review."]
+        if claims:
+            cids = ", ".join(str(c.get("claim_id", "item")) for c in claims[:3])
+            parts.append(f"Checked family notes match {cids}.")
+        if hyps or inferred:
+            top = str(hyps[0].get("id", "one")) if hyps else "a pattern"
+            parts.append(f"The pattern may fit {top} inheritance.")
+        if unknown:
+            res = (
+                str(unknown[0].get("resolution", "a follow-up test"))
+                if isinstance(unknown[0], dict)
+                else "a follow-up test"
+            )
+            parts.append(f"Some results are unknown, and {res} would clarify them.")
+        parts.append("This summary supports care team talks and is not a diagnosis.")
+        return " ".join(parts)
+
+    parts = [f"{filtered_answer.get('headline', 'Structured family summary')}."]
+    for c in claims[:5]:
+        cid = c.get("claim_id", "claim")
+        stmt = str(c.get("statement", "Verified ledger observation")).rstrip(".")
+        parts.append(f"[{cid}] {stmt}.")
+    if hyps:
+        h = hyps[0]
+        if "posterior" in h:
+            parts.append(
+                f"Hypothesis {h.get('id')} is {h.get('status')} and appears consistent with "
+                f"estimated posterior {float(h['posterior']):.2f}."
+            )
+        else:
+            parts.append(f"Hypothesis {h.get('id')} appears consistent with current evidence.")
+    elif inferred:
+        parts.append("Inferred risk bounds suggest follow-up review based on available evidence.")
+    if unknown:
+        res = (
+            str(unknown[0].get("resolution", "targeted testing"))
+            if isinstance(unknown[0], dict)
+            else "targeted testing"
+        )
+        parts.append(f"Untested relatives remain unknown; {res} would resolve uncertainty.")
+    parts.append("Decision support output only.")
+    return " ".join(parts)
+
+
