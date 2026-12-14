@@ -1,4 +1,4 @@
-﻿"""M6 Full Registry tests (Part 9.4): 105 functions F001-F105, op counts, acyclic DAG,
+"""M6 Full Registry tests (Part 9.4): 105 functions F001-F105, op counts, acyclic DAG,
 3 tests per function (success, edge/empty, policy/forbidden role), KM vs lifelines differential check,
 what-if immutability, and negative-control STRICT_UNKNOWN rejection.
 """
@@ -308,3 +308,52 @@ async def test_each_function_forbidden_role_rejected(fid: str) -> None:
     assert exc.value.code == "E_POLICY"
 
 
+def test_kaplan_meier_differential_against_lifelines() -> None:
+    durations = [20.0, 25.0, 30.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0]
+    events = [1, 0, 1, 1, 0, 1, 1, 0, 1, 0]
+    kmf = KaplanMeierFitter()
+    kmf.fit(durations, event_observed=events)
+    ours = kaplan_meier_estimator(durations, events)
+    for pt in ours:
+        t = pt["age"]
+        expected_surv = float(kmf.survival_function_.loc[t, "KM_estimate"])
+        assert abs(pt["survival"] - expected_surv) < 1e-6
+
+
+@pytest.mark.asyncio
+async def test_negative_control_strict_unknown_and_whatif_non_persistent() -> None:
+    reg = build_full_registry()
+    bb = _rich_blackboard()
+    # Negative control: mark every variant STRICT_UNKNOWN
+    lv = copy.deepcopy(bb["ledger_view"])  # type: ignore[arg-type]
+    for vr in lv["variant_records"]:
+        vr["epistemic_state"] = "STRICT_UNKNOWN"
+        vr["zygosity"] = "UNKNOWN"
+    orig_snapshot = copy.deepcopy(lv)
+    bb["ledger_view"] = lv
+
+    svcs = _services()
+    await _populate_prereqs(reg, "F020", Role.CLINICIAN, bb, svcs)
+    ctx = RunContext(run_id="run-neg", role=Role.CLINICIAN, ledger_version="3", services=svcs)
+    ep = await reg.get("F020")[1](ctx, {}, {"ledger_view": bb["ledger_view"]})
+    states = [r["epistemic_state"] for r in ep["epistemic_states"]["records"]]  # type: ignore[index]
+    assert all(s == "STRICT_UNKNOWN" for s in states)
+    assert "VERIFIED_ABSENT" not in states
+
+    # What-if scenario never mutates input ledger
+    scen = await reg.get("F089")[1](
+        ctx,
+        {"target_id": "II2", "new_state": "VERIFIED_PRESENT"},
+        {"ledger_view": bb["ledger_view"], "entities": bb["entities"]},
+    )
+    assert scen["scenario_result"]["non_persistent"] is True  # type: ignore[index]
+    assert lv == orig_snapshot
+
+    # INFER timeout / degradation test on F063
+    await _populate_prereqs(reg, "F063", Role.CLINICIAN, bb, svcs)
+    down_ctx = RunContext(
+        run_id="run-down", role=Role.CLINICIAN, ledger_version="3", services=_services(model_down=True)
+    )
+    with pytest.raises(FunctionError) as exc:
+        await reg.get("F063")[1](down_ctx, {}, {k: bb[k] for k in reg.spec("F063").requires})
+    assert exc.value.code == "E_TIER2"
