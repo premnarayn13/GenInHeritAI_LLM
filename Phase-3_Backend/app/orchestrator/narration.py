@@ -1,4 +1,4 @@
-﻿"""Role filter (F099), de-identification (F006), citations (F102), template/LLM narration (F100/F101),
+"""Role filter (F099), de-identification (F006), citations (F102), template/LLM narration (F100/F101),
 and uncertainty/numeric/readability enforcement (F103) implementing Part 13.
 """
 
@@ -326,3 +326,113 @@ def render_template_narrative(filtered_answer: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+class NarrativeValidationResult(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    passed: bool
+    reasons: list[str] = Field(default_factory=list)
+    fk_grade: float = 0.0
+
+
+def validate_narrative_output(
+    narrative_text: str,
+    filtered_answer: dict[str, Any],
+    *,
+    allowed_numbers: list[float] | None = None,
+    allowed_claim_ids: set[str] | None = None,
+) -> NarrativeValidationResult:
+    """F103: Strict faithfulness, claim mapping, hedging, unknown resolution, banned phrases & FK grade."""
+    reasons: list[str] = []
+    lower = narrative_text.lower()
+    role = str(filtered_answer.get("role", "CLINICIAN"))
+
+    # 1. Banned phrases check
+    for phrase in BANNED_NARRATIVE_PHRASES:
+        if phrase in lower:
+            reasons.append(f"Banned deterministic/prescriptive phrase detected: {phrase}")
+
+    # 2. Numeric faithfulness (percent & fraction normalized)
+    nums_allowed: set[float] = set(allowed_numbers or [])
+    nums_allowed.add(float(filtered_answer.get("ledger_version", 0)))
+    for h in filtered_answer.get("hypotheses", []):
+        if isinstance(h, dict) and isinstance(h.get("posterior"), (int, float)):
+            val = float(h["posterior"])
+            nums_allowed.update({val, round(val, 4), round(val * 100.0, 4)})
+    for c in filtered_answer.get("claims", []):
+        if isinstance(c, dict):
+            for v in c.get("values", []):
+                if isinstance(v, (int, float)):
+                    nums_allowed.update({float(v), round(float(v) * 100.0, 4)})
+
+    for raw_tok in _NUMBER_RE.findall(narrative_text):
+        # Ignore integers immediately inside bracketed claim tags like [claim_1]
+        if raw_tok.endswith("%"):
+            num_val = float(raw_tok[:-1])
+            frac_val = num_val / 100.0
+            ok = any(abs(num_val - a) <= 1e-4 or abs(frac_val - a) <= 1e-4 for a in nums_allowed)
+        elif "/" in raw_tok:
+            p, q = raw_tok.split("/", 1)
+            frac_val = float(p) / float(q) if float(q) != 0 else -1.0
+            ok = any(abs(frac_val - a) <= 1e-4 for a in nums_allowed)
+        else:
+            # Skip digits embedded inside claim_N ids
+            if f"claim_{raw_tok}" in narrative_text:
+                continue
+            num_val = float(raw_tok)
+            ok = any(abs(num_val - a) <= 1e-4 for a in nums_allowed)
+        if not ok:
+            reasons.append(f"Unverified number {raw_tok} absent from structured payload")
+
+    # 3. Factual claim attribution if claims exist and strict citation ids provided
+    cids = (
+        allowed_claim_ids
+        if allowed_claim_ids is not None
+        else {str(c.get("claim_id", "")) for c in filtered_answer.get("claims", []) if isinstance(c, dict)}
+    )
+    if cids and not any(cid in narrative_text for cid in cids):
+        reasons.append("Narrative failed to reference any verified claim_id")
+
+    # 4. Hedging when inferred items exist
+    if (filtered_answer.get("inferred") or filtered_answer.get("hypotheses")) and not any(
+        m in lower for m in HEDGING_MARKERS
+    ):
+        reasons.append("Inferred findings require approved hedging language")
+
+    # 5. Unknown language when unknown items exist
+    if filtered_answer.get("unknown") and not any(m in lower for m in UNKNOWN_MARKERS):
+        reasons.append("Unknown items must be explicitly stated as unknown")
+
+    # 6. Reading level for PATIENT_MEDIATED
+    fk = flesch_kincaid_grade(narrative_text)
+    if role == "PATIENT_MEDIATED" and fk > 9.0:
+        reasons.append(f"Flesch-Kincaid grade {fk} exceeds PATIENT_MEDIATED limit of 9.0")
+
+    return NarrativeValidationResult(passed=not reasons, reasons=reasons, fk_grade=fk)
+
+
+async def generate_verified_narrative(
+    filtered_answer: dict[str, Any],
+    *,
+    narrator_client: NarratorClientLookup | None = None,
+    enable_external_narrator: bool = False,
+) -> tuple[str, bool]:
+    """Run F006 + F100 (optional) + F103; fall back to F101 deterministically on any validation failure.
+
+    Returns `(narrative_text, used_fallback)`.
+    """
+    payload = deidentify_for_narrator(filtered_answer)
+    if enable_external_narrator and narrator_client is not None:
+        try:
+            resp = await narrator_client.narrate(payload)
+            candidate = str(getattr(resp, "text", resp))
+            check = validate_narrative_output(
+                candidate,
+                filtered_answer,
+                allowed_numbers=payload.allowed_numbers,
+            )
+            if check.passed:
+                return candidate, False
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning("external_narrator_fallback", error_type=type(exc).__name__)
+    fallback = render_template_narrative(filtered_answer)
+    return fallback, True
