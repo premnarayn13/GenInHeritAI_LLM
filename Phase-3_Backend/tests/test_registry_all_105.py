@@ -265,3 +265,46 @@ async def test_each_function_success(fid: str) -> None:
 
 @pytest.mark.parametrize("fid", _ALL_IDS)
 @pytest.mark.asyncio
+async def test_each_function_empty_or_edge_input(fid: str) -> None:
+    reg = build_full_registry()
+    spec = reg.spec(fid)
+    role = Role.CLINICIAN if Role.CLINICIAN in spec.roles else sorted(spec.roles, key=lambda r: r.value)[0]
+    bb = _rich_blackboard()
+    # Replace ledger with sparse STRICT_UNKNOWN family
+    bb["ledger_view"] = {
+        "family_id": "fam-empty",
+        "version": 1,
+        "individuals": [],
+        "genomic_edges": [],
+        "evidence_items": [],
+        "variant_records": [],
+        "phenotype_observations": [],
+    }
+    svcs = _services()
+    await _populate_prereqs(reg, fid, role, bb, svcs)
+    ctx = RunContext(run_id="run-edge", role=role, ledger_version="1", services=svcs)
+    if fid == "F024":
+        with pytest.raises(FunctionError) as exc:
+            await reg.get(fid)[1](ctx, {}, {k: bb[k] for k in spec.requires})
+        assert exc.value.code == "E_DATA"
+    else:
+        out = await reg.get(fid)[1](ctx, {}, {k: bb[k] for k in spec.requires})
+        assert set(out) == set(spec.provides)
+
+
+@pytest.mark.parametrize("fid", _ALL_IDS)
+@pytest.mark.asyncio
+async def test_each_function_forbidden_role_rejected(fid: str) -> None:
+    reg = build_full_registry()
+    spec = reg.spec(fid)
+    forbidden = set(Role) - set(spec.roles)
+    if not forbidden:
+        return  # Function permits all CRSP roles
+    bad_role = sorted(forbidden, key=lambda r: r.value)[0]
+    bb = _rich_blackboard()
+    ctx = RunContext(run_id="run-deny", role=bad_role, ledger_version="3", services=_services())
+    with pytest.raises(FunctionError) as exc:
+        await reg.get(fid)[1](ctx, {}, {k: bb.get(k, {}) for k in spec.requires})
+    assert exc.value.code == "E_POLICY"
+
+
