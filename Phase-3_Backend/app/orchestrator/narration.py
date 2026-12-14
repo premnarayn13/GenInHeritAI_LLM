@@ -148,3 +148,127 @@ def apply_role_policy_filter(core_answer: dict[str, Any], role: str) -> dict[str
     return out
 
 
+def attach_citations(
+    filtered_answer: dict[str, Any],
+    claim_evidence_map: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    """F102: Link every claim and summary statement to provenance evidence/knowledge ids."""
+    out = dict(filtered_answer)
+    ev_map = claim_evidence_map or {}
+    all_citations: list[str] = list(out.get("citations", []))
+    new_claims: list[dict[str, Any]] = []
+    for idx, c in enumerate(out.get("claims", [])):
+        cc = dict(c)
+        cid = str(cc.get("claim_id") or f"claim_{idx + 1}")
+        cc["claim_id"] = cid
+        ev_ids = list(dict.fromkeys([*(cc.get("evidence_ids") or []), *ev_map.get(cid, [])]))
+        cc["evidence_ids"] = ev_ids
+        new_claims.append(cc)
+        for eid in ev_ids:
+            if eid not in all_citations:
+                all_citations.append(eid)
+    out["claims"] = new_claims
+    out["citations"] = all_citations
+    return out
+
+
+def deidentify_for_narrator(filtered_answer: dict[str, Any]) -> DeidentifiedNarratorPayload:
+    """F006: Replace people with slots, strip dates/free-text/lab/record ids, keep numbers & statuses."""
+    person_slots: dict[str, str] = {}
+
+    def _slot_for(raw_person: str) -> str:
+        if raw_person not in person_slots:
+            idx = len(person_slots)
+            person_slots[raw_person] = f"INDIVIDUAL_{chr(65 + (idx % 26))}"
+        return person_slots[raw_person]
+
+    def _scrub_text(txt: str) -> str:
+        cleaned = _DATE_OR_HGVS_RE.sub("[REDACTED_TOKEN]", txt)
+        for orig, slot in person_slots.items():
+            cleaned = cleaned.replace(orig, slot)
+        return re.sub(r"\b(?:I|II|III|IV|V|VI)-\d+\b", "INDIVIDUAL_SLOT", cleaned)
+
+    # Pre-register any known individual keys
+    for item in filtered_answer.get("verified", []):
+        if isinstance(item, dict) and item.get("individual_id"):
+            _slot_for(str(item["individual_id"]))
+    for c in filtered_answer.get("claims", []):
+        if isinstance(c, dict) and c.get("individual_id"):
+            _slot_for(str(c["individual_id"]))
+
+    slot_claims: list[DeidentifiedSlotItem] = []
+    allowed_nums: set[float] = {float(filtered_answer.get("ledger_version", 0))}
+    allowed_entities: set[str] = set()
+
+    for c in filtered_answer.get("claims", []):
+        if not isinstance(c, dict):
+            continue
+        raw_person = str(c.get("individual_id") or "UNSPECIFIED")
+        slot = _slot_for(raw_person) if raw_person != "UNSPECIFIED" else "FAMILY_GROUP"
+        if raw_person != "UNSPECIFIED":
+            allowed_entities.add(slot)
+        vals = [float(v) for v in c.get("values", []) if isinstance(v, (int, float))]
+        allowed_nums.update(vals)
+        gene = str(c.get("gene") or "")
+        if gene:
+            allowed_entities.add(gene)
+        # Drop free text (`statement`); pass only de-identified structured slot descriptors (Part 13.2)
+        status_val = str(c.get("status", "VERIFIED_PRESENT"))
+        structured_summary = f"{slot} {gene or 'locus'} {status_val}"
+        slot_claims.append(
+            DeidentifiedSlotItem(
+                claim_id=str(c.get("claim_id", "claim")),
+                slot=slot,
+                status=str(c.get("status", "VERIFIED_PRESENT")),
+                summary=structured_summary,
+                values=vals,
+            )
+        )
+
+    hyps_out: list[dict[str, Any]] = []
+    for h in filtered_answer.get("hypotheses", []):
+        if not isinstance(h, dict):
+            continue
+        hid = str(h.get("id", ""))
+        allowed_entities.add(hid)
+        h_clean: dict[str, Any] = {"id": hid, "status": str(h.get("status", "POSSIBLE"))}
+        if "posterior" in h and isinstance(h["posterior"], (int, float)):
+            val = float(h["posterior"])
+            h_clean["posterior"] = val
+            allowed_nums.add(val)
+            allowed_nums.add(round(val * 100.0, 4))
+        hyps_out.append(h_clean)
+
+    # Include numbers appearing explicitly in verified/inferred/unknown items
+    for bucket in ("verified", "inferred", "unknown"):
+        for item in filtered_answer.get(bucket, []):
+            if isinstance(item, dict):
+                for k in ("value", "posterior", "probability", "kinship"):
+                    v = item.get(k)
+                    if isinstance(v, (int, float)):
+                        allowed_nums.add(float(v))
+                        allowed_nums.add(round(float(v) * 100.0, 4))
+
+    unknown_items = filtered_answer.get("unknown", [])
+    resolutions = [
+        _scrub_text(str(u.get("resolution", "Additional testing required")))
+        if isinstance(u, dict)
+        else "Additional testing required"
+        for u in unknown_items
+    ]
+
+    return DeidentifiedNarratorPayload(
+        intent=str(filtered_answer.get("intent", "T01")),
+        role=str(filtered_answer.get("role", "CLINICIAN")),
+        ledger_version=int(filtered_answer.get("ledger_version", 1)),
+        headline=f"Structured analysis summary for intent {filtered_answer.get('intent', 'T01')}",
+        slot_claims=slot_claims,
+        hypotheses=hyps_out,
+        allowed_numbers=sorted(allowed_nums),
+        allowed_entities=sorted(allowed_entities),
+        has_inferred=bool(filtered_answer.get("inferred") or hyps_out),
+        has_unknown=bool(unknown_items),
+        unknown_resolutions=resolutions,
+    )
+
+
