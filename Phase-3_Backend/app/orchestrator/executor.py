@@ -109,3 +109,21 @@ class InMemoryCache:
 
 
 @dataclass(frozen=True)
+class RunOutcome:
+    status: Literal["completed", "completed_degraded", "failed", "cancelled"]
+    failed: tuple[str, ...] = ()
+    degraded: tuple[str, ...] = ()
+    skipped: tuple[str, ...] = ()
+    error_code: str | None = None
+
+
+def _error_code(exc: BaseException) -> str:
+    if isinstance(exc, FunctionError):
+        return exc.code
+    if isinstance(exc, TimeoutError):
+        return "E_TIMEOUT"
+    if isinstance(exc, ContractError):
+        return "E_CONTRACT"
+    return "E_INTERNAL"  # never put exception text on the wire; log it server-side instead
+
+
