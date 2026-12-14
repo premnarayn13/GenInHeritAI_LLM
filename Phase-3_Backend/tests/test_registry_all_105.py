@@ -220,3 +220,48 @@ def test_registry_part94_structural_invariants() -> None:
 _ALL_IDS = [f"F{i:03d}" for i in range(1, 106)]
 
 
+async def _populate_prereqs(
+    reg: Any,
+    fid: str,
+    role: Role,
+    bb: dict[str, JsonValue],
+    svcs: dict[str, object],
+) -> None:
+    """Resolve and execute transitive prerequisites for `fid` sequentially for unit testing."""
+    visiting: set[str] = set()
+    ctx = RunContext(run_id="run-unit", role=role, ledger_version="3", services=svcs)
+
+    async def _run_fid(cur_fid: str) -> None:
+        if cur_fid in visiting:
+            return
+        visiting.add(cur_fid)
+        spec = reg.spec(cur_fid)
+        for req in spec.requires:
+            if req in bb:
+                continue
+            prov = reg.provider_of(req)
+            if prov:
+                await _run_fid(prov)
+        if cur_fid != fid:
+            out = await reg.get(cur_fid)[1](ctx, {}, {k: bb[k] for k in spec.requires})
+            bb.update(out)
+
+    await _run_fid(fid)
+
+
+@pytest.mark.parametrize("fid", _ALL_IDS)
+@pytest.mark.asyncio
+async def test_each_function_success(fid: str) -> None:
+    reg = build_full_registry()
+    spec = reg.spec(fid)
+    role = Role.CLINICIAN if Role.CLINICIAN in spec.roles else sorted(spec.roles, key=lambda r: r.value)[0]
+    bb = _rich_blackboard()
+    svcs = _services()
+    await _populate_prereqs(reg, fid, role, bb, svcs)
+    ctx = RunContext(run_id="run-ok", role=role, ledger_version="3", services=svcs)
+    out = await reg.get(fid)[1](ctx, {}, {k: bb[k] for k in spec.requires})
+    assert set(out) == set(spec.provides)
+
+
+@pytest.mark.parametrize("fid", _ALL_IDS)
+@pytest.mark.asyncio
