@@ -162,3 +162,110 @@ class _VisualBase(BaseModel):
         return stripped
 
 
+class PlotlySpec(_VisualBase):
+    kind: Literal["plotly"] = "plotly"
+    data: list[dict[str, JsonValue]]
+    layout: dict[str, JsonValue] = Field(default_factory=dict)
+    config: dict[str, JsonValue] | None = None
+
+    @model_validator(mode="after")
+    def _validate_plotly_safety(self) -> PlotlySpec:
+        for idx, trace in enumerate(self.data):
+            bad = set(trace) - ALLOWED_PLOTLY_TRACE_KEYS
+            if bad:
+                raise ValueError(f"disallowed plotly trace keys at data[{idx}]: {sorted(bad)}")
+            _scan_safe_value(trace, f"data[{idx}]")
+        bad_layout = set(self.layout) - ALLOWED_PLOTLY_LAYOUT_KEYS
+        if bad_layout:
+            raise ValueError(f"disallowed plotly layout keys: {sorted(bad_layout)}")
+        _scan_safe_value(self.layout, "layout")
+        if self.config is not None:
+            bad_cfg = set(self.config) - ALLOWED_PLOTLY_CONFIG_KEYS
+            if bad_cfg:
+                raise ValueError(f"disallowed plotly config keys: {sorted(bad_cfg)}")
+            _scan_safe_value(self.config, "config")
+        raw = json.dumps(
+            {"data": self.data, "layout": self.layout, "config": self.config},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(raw) > MAX_PLOTLY_BYTES:
+            raise ValueError(f"PlotlySpec exceeds 512 KB limit ({len(raw)} bytes)")
+        return self
+
+
+class PedigreeNode(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: str
+    label: str
+    sex: Literal["MALE", "FEMALE", "UNKNOWN", "INTERSEX"]
+    karyotype: str = "46,XX"
+    affected_state: str = "UNKNOWN"
+    epistemic_state: str = "STRICT_UNKNOWN"
+    deceased: bool = False
+    proband: bool = False
+    generation: int = Field(ge=1)
+    x: int
+    y: int
+    badges: list[str] = Field(default_factory=list)
+
+
+class PedigreeEdge(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", populate_by_name=True)
+
+    type: str
+    from_: str = Field(alias="from")
+    to: str
+    style: str = "solid"
+
+
+class PedigreeCouple(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    partner_a: str
+    partner_b: str
+    consanguineous: bool = False
+    style: Literal["standard", "consanguineous"] = "standard"
+
+
+class PedigreeSibship(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    parent_ids: list[str]
+    child_ids: list[str]
+
+
+class PedigreeTwin(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    twin_group_id: str
+    member_ids: list[str]
+    zygosity: Literal["mz", "dz", "unknown"] = "unknown"
+    bar: bool = False
+
+
+class PedigreeLegendItem(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    token: str
+    label: str
+
+    @field_validator("token")
+    @classmethod
+    def _token_allowed(cls, v: str) -> str:
+        if v not in SEMANTIC_COLOR_TOKENS:
+            raise ValueError(f"legend color token {v!r} must be a semantic token")
+        return v
+
+
+class PedigreeBounds(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    min_x: int
+    max_x: int
+    min_y: int
+    max_y: int
+    width: int
+    height: int
+
+
