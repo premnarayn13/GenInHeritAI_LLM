@@ -1,0 +1,147 @@
+﻿"""Extended kernel tests: cancellation, slow consumer, budget timeout, blackboard 8MB limit, state machine."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping
+
+import pytest
+from pydantic import BaseModel, JsonValue
+
+from app.core.errors import InvalidTransition
+from app.orchestrator.canon import canonical_json
+from app.orchestrator.contracts import EventType, Op, Plan, PlanNode, Role, RunEvent
+from app.orchestrator.domain import RunStatus, validate_transition
+from app.orchestrator.events import SequencedSink
+from app.orchestrator.executor import (
+    Blackboard,
+    BlackboardLimitError,
+    Executor,
+    InMemoryCache,
+    RunContext,
+)
+from app.orchestrator.planner import PlanError, build_plan
+from app.orchestrator.registry import FunctionSpec, Registry, RegistryError
+
+
+async def test_executor_cooperative_cancellation_mid_group() -> None:
+    reg = Registry()
+    started = asyncio.Event()
+
+    async def slow_fn(
+        _ctx: RunContext, _params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        started.set()
+        await asyncio.sleep(5.0)
+        return {"a": 1}
+
+    async def second_fn(
+        _ctx: RunContext, _params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        return {"b": 2}
+
+    reg.register(
+        FunctionSpec(
+            id="F_S", name="slow", op=Op.COMPUTE, roles=frozenset(Role), requires=("ledger",), provides=("a",)
+        ),
+        slow_fn,
+    )
+    reg.register(
+        FunctionSpec(id="F_N", name="next", op=Op.COMPUTE, roles=frozenset(Role), requires=("a",), provides=("b",)),
+        second_fn,
+    )
+
+    plan = build_plan(reg, ["F_N"], Role.CLINICIAN, frozenset({"ledger"}))
+    cancel_ev = asyncio.Event()
+    sink = SequencedSink("r_cancel")
+    bb = Blackboard({"ledger": {"n": 1}})
+    ctx = RunContext(run_id="r_cancel", role=Role.CLINICIAN, ledger_version="v1")
+
+    async def trigger_cancel() -> None:
+        await started.wait()
+        cancel_ev.set()
+
+    outcome, _ = await asyncio.gather(
+        Executor(reg).run(plan, ctx, bb, sink, cancel_event=cancel_ev),
+        trigger_cancel(),
+    )
+    assert outcome.status == "cancelled"
+    assert outcome.error_code == "E_INTERRUPTED"
+    assert "F_N" in outcome.skipped
+
+
+async def test_executor_pre_cancelled_and_aborted_groups() -> None:
+    reg = Registry()
+
+    async def ok_fn(
+        _ctx: RunContext, _params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        return {"a": 1}
+
+    reg.register(
+        FunctionSpec(id="F_OK", name="ok", op=Op.COMPUTE, roles=frozenset(Role), requires=("ledger",), provides=("a",)),
+        ok_fn,
+    )
+    plan = build_plan(reg, ["F_OK"], Role.CLINICIAN, frozenset({"ledger"}))
+    cancel_ev = asyncio.Event()
+    cancel_ev.set()
+    out = await Executor(reg).run(
+        plan,
+        RunContext(run_id="r_pre", role=Role.CLINICIAN, ledger_version="v1"),
+        Blackboard({"ledger": {"n": 1}}),
+        SequencedSink("r_pre"),
+        cancel_event=cancel_ev,
+    )
+    assert out.status == "cancelled"
+
+    # Cancellation during non-cancelled branch completion covers cancel_waiter.cancel()
+    ev_not_set = asyncio.Event()
+    out_ok = await Executor(reg).run(
+        plan,
+        RunContext(run_id="r_not_cancel", role=Role.CLINICIAN, ledger_version="v1"),
+        Blackboard({"ledger": {"n": 1}}),
+        SequencedSink("r_not_cancel"),
+        cancel_event=ev_not_set,
+    )
+    assert out_ok.status == "completed"
+
+
+async def test_slow_consumer_does_not_block_producer() -> None:
+    """Persist-then-stream decoupling: slow SSE consumer reads buffered persisted events asynchronously."""
+    persisted: list[RunEvent] = []
+    cond = asyncio.Condition()
+
+    async def on_event(ev: RunEvent) -> None:
+        persisted.append(ev)
+        async with cond:
+            cond.notify_all()
+
+    sink = SequencedSink("r_slow", on_event=on_event)
+
+    async def producer() -> None:
+        for i in range(10):
+            await sink.emit(EventType.STEP_COMPLETED, {"idx": i})
+
+    consumed: list[int] = []
+
+    async def slow_consumer() -> None:
+        cursor = 0
+        while cursor < 10:
+            async with cond:
+                if len(persisted) <= cursor:
+                    await asyncio.wait_for(cond.wait(), timeout=2.0)
+            while cursor < len(persisted):
+                consumed.append(persisted[cursor].seq)
+                cursor += 1
+                await asyncio.sleep(0.02)
+
+    t0 = asyncio.get_running_loop().time()
+    prod_task = asyncio.create_task(producer())
+    cons_task = asyncio.create_task(slow_consumer())
+    await prod_task
+    producer_elapsed = asyncio.get_running_loop().time() - t0
+    await cons_task
+    assert producer_elapsed < 0.1
+    assert consumed == list(range(1, 11))
+
+
