@@ -1,4 +1,4 @@
-﻿"""Declarative visual specification schemas (Pydantic v2, strict, semantic color tokens only)."""
+"""Declarative visual specification schemas (Pydantic v2, strict, semantic color tokens only)."""
 
 from __future__ import annotations
 
@@ -269,3 +269,68 @@ class PedigreeBounds(BaseModel):
     height: int
 
 
+class PedigreeSpec(_VisualBase):
+    kind: Literal["pedigree"] = "pedigree"
+    nodes: list[PedigreeNode]
+    edges: list[PedigreeEdge]
+    couples: list[PedigreeCouple]
+    sibships: list[PedigreeSibship]
+    twins: list[PedigreeTwin]
+    legend: list[PedigreeLegendItem]
+    bounds: PedigreeBounds
+
+    @model_validator(mode="after")
+    def _validate_no_hex(self) -> PedigreeSpec:
+        _scan_safe_value(self.model_dump(mode="json", by_alias=True), "pedigree")
+        return self
+
+
+class GraphSpec(_VisualBase):
+    kind: Literal["graph"] = "graph"
+    nodes: list[dict[str, JsonValue]]
+    edges: list[dict[str, JsonValue]]
+    direction: Literal["TB", "LR"] = "TB"
+    mermaid: str
+
+    @model_validator(mode="after")
+    def _validate_safe_mermaid(self) -> GraphSpec:
+        if _DISALLOWED_URI_OR_SCRIPT_RE.search(self.mermaid):
+            raise ValueError("mermaid string contains disallowed script or URL")
+        if _HEX_COLOR_RE.search(self.mermaid):
+            raise ValueError("mermaid string must not use raw hex colors")
+        for idx, node in enumerate(self.nodes):
+            _scan_safe_value(node, f"graph.nodes[{idx}]")
+        for idx, edge in enumerate(self.edges):
+            _scan_safe_value(edge, f"graph.edges[{idx}]")
+        return self
+
+
+class TableSpec(_VisualBase):
+    kind: Literal["table"] = "table"
+    columns: list[TableColumn]
+    rows: list[list[JsonValue]]
+    footnotes: list[str] = Field(default_factory=list)
+
+
+ChartSpec = Annotated[PlotlySpec | PedigreeSpec | GraphSpec | TableSpec, Field(discriminator="kind")]
+
+
+class VisualPlan(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    visuals: list[ChartSpec] = Field(default_factory=list, max_length=3)
+    primary_id: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_primary(self) -> VisualPlan:
+        if not self.visuals:
+            if self.primary_id is not None:
+                raise ValueError("primary_id must be None when visuals is empty")
+            return self
+        ids = {v.id for v in self.visuals}
+        primaries = [v.id for v in self.visuals if v.primary]
+        if len(primaries) != 1:
+            raise ValueError("exactly one visual must be marked primary=True")
+        if self.primary_id != primaries[0] or self.primary_id not in ids:
+            raise ValueError("primary_id must match the single primary visual")
+        return self
