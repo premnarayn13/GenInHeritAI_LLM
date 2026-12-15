@@ -1,4 +1,4 @@
-﻿"""Extended kernel tests: cancellation, slow consumer, budget timeout, blackboard 8MB limit, state machine."""
+"""Extended kernel tests: cancellation, slow consumer, budget timeout, blackboard 8MB limit, state machine."""
 
 from __future__ import annotations
 
@@ -237,3 +237,133 @@ def test_canon_basemodel_set_and_unserialisable() -> None:
         canonical_json({"bad": object()})
 
 
+def test_blackboard_and_lru_cache_and_registry_validation() -> None:
+    bb = Blackboard(max_bytes=100)
+    bb.put("small", {"k": 1}, "F1")
+    assert bb.size_bytes > 0
+    assert bb.keys() == frozenset({"small"})
+    assert bb.get_optional("missing", "fallback") == "fallback"
+    with pytest.raises(BlackboardLimitError) as exc_info:
+        bb.put("big", "x" * 200, "F1")
+    assert exc_info.value.code == "E_RESOURCE"
+
+    cache = InMemoryCache(max_entries=2)
+    cache.put("k1", {"v": 1})
+    cache.put("k2", {"v": 2})
+    assert cache.get("k1") == {"v": 1}
+    cache.put("k3", {"v": 3})  # evicts k2
+    assert cache.get("k2") is None
+    assert cache.get("k3") == {"v": 3}
+
+    async def noop(_ctx: RunContext, _p: Mapping[str, JsonValue], _i: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+        return {"x": 1}
+
+    reg = Registry()
+    with pytest.raises(RegistryError):
+        reg.register(FunctionSpec(id="F0", name="x", op=Op.READ, roles=frozenset()), noop)
+    with pytest.raises(RegistryError):
+        reg.register(FunctionSpec(id="F0", name="x", op=Op.READ, roles=frozenset(Role), timeout_ms=0), noop)
+    reg.register(FunctionSpec(id="F1", name="f1", op=Op.READ, roles=frozenset(Role), provides=("x",)), noop)
+    assert reg.ids() == ["F1"]
+    assert reg.stats()["READ"] == 1
+
+
+@pytest.mark.parametrize(
+    ("current", "target", "valid"),
+    [
+        (RunStatus.QUEUED, RunStatus.PLANNING, True),
+        (RunStatus.QUEUED, RunStatus.CANCELLED, True),
+        (RunStatus.QUEUED, RunStatus.COMPLETED, False),
+        (RunStatus.PLANNING, RunStatus.AWAITING_CLARIFICATION, True),
+        (RunStatus.AWAITING_CLARIFICATION, RunStatus.PLANNING, True),
+        (RunStatus.AWAITING_CLARIFICATION, RunStatus.RUNNING, False),
+        (RunStatus.PLANNING, RunStatus.RUNNING, True),
+        (RunStatus.RUNNING, RunStatus.COMPLETED, True),
+        (RunStatus.RUNNING, RunStatus.COMPLETED_DEGRADED, True),
+        (RunStatus.RUNNING, RunStatus.FAILED, True),
+        (RunStatus.RUNNING, RunStatus.CANCELLED, True),
+        (RunStatus.COMPLETED, RunStatus.RUNNING, False),
+        (RunStatus.FAILED, RunStatus.QUEUED, False),
+        (RunStatus.CANCELLED, RunStatus.PLANNING, False),
+    ],
+)
+def test_run_lifecycle_state_machine(current: RunStatus, target: RunStatus, valid: bool) -> None:
+    if valid:
+        assert validate_transition(current, target) == target
+    else:
+        with pytest.raises(InvalidTransition):
+            validate_transition(current, target)
+
+
+def test_planner_detects_provider_cycle() -> None:
+    async def noop(
+        _ctx: RunContext, _params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        return {}
+
+    reg = Registry()
+    reg.register(
+        FunctionSpec(id="F_A", name="a", op=Op.COMPUTE, roles=frozenset(Role), requires=("b",), provides=("a",)),
+        noop,
+    )
+    reg.register(
+        FunctionSpec(id="F_B", name="b", op=Op.COMPUTE, roles=frozenset(Role), requires=("a",), provides=("b",)),
+        noop,
+    )
+    with pytest.raises(PlanError, match="cycle"):
+        build_plan(reg, ["F_A"], Role.CLINICIAN, frozenset())
+
+
+async def test_executor_skips_required_downstream_on_degraded_dependency() -> None:
+    async def degradable_fail(
+        _ctx: RunContext, _params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        raise RuntimeError("soft-fail")
+
+    async def required_downstream(
+        _ctx: RunContext, _params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        return {"out": 1}
+
+    reg = Registry()
+    reg.register(
+        FunctionSpec(
+            id="F_SOFT",
+            name="soft",
+            op=Op.INFER,
+            roles=frozenset(Role),
+            requires=("ledger",),
+            provides=("soft",),
+            degradable=True,
+        ),
+        degradable_fail,
+    )
+    reg.register(
+        FunctionSpec(
+            id="F_REQ",
+            name="req",
+            op=Op.VERIFY,
+            roles=frozenset(Role),
+            requires=("soft",),
+            provides=("out",),
+            degradable=False,
+        ),
+        required_downstream,
+    )
+    plan = Plan(
+        nodes=(
+            PlanNode(node_id="F_SOFT", function_id="F_SOFT", deps=()),
+            PlanNode(node_id="F_REQ", function_id="F_REQ", deps=("F_SOFT",)),
+        ),
+        groups=(("F_SOFT",), ("F_REQ",)),
+        plan_hash="h-deg",
+    )
+    out = await Executor(reg).run(
+        plan,
+        RunContext(run_id="r_deg_req", role=Role.CLINICIAN, ledger_version="v1"),
+        Blackboard({"ledger": {"n": 1}}),
+        SequencedSink("r_deg_req"),
+    )
+    assert out.status == "failed"
+    assert out.degraded == ("F_SOFT",)
+    assert out.skipped == ("F_REQ",)
