@@ -1,4 +1,4 @@
-﻿"""Pure declarative visual selection engine implementing Part 11.2 rules."""
+"""Pure declarative visual selection engine implementing Part 11.2 rules."""
 
 from __future__ import annotations
 
@@ -137,3 +137,105 @@ def select_visual_tags(
     return selected[:MAX_VISUALS_PER_ANSWER]
 
 
+def select_visuals(
+    *,
+    intent: str,
+    role: str,
+    data_shapes: VisualSelectionDataShapes,
+    entities: dict[str, Any] | None = None,
+    preferences: dict[str, Any] | None = None,
+    payload: dict[str, Any] | None = None,
+    artifact_hashes: list[str] | None = None,
+) -> VisualPlan:
+    """Select and build validated declarative ChartSpecs (<=3, single primary, Part 11.1-11.6)."""
+    _ = entities
+    prefs = preferences or {}
+    data = payload or {}
+    user_requested = bool(prefs.get("want_visual", False))
+    simplified = role == "PATIENT_MEDIATED"
+
+    tags = select_visual_tags(
+        intent=intent,
+        role=role,
+        data_shapes=data_shapes,
+        user_requested_visual=user_requested,
+    )
+    if not tags:
+        return VisualPlan(visuals=[], primary_id=None)
+
+    raw_specs: list[ChartSpec] = []
+    hashes = artifact_hashes or []
+
+    for tag in tags:
+        spec: ChartSpec
+        if tag == "pedigree":
+            ledger = dict(data.get("ledger") or {"individuals": [], "genomic_edges": []})
+            spec = layout_pedigree(
+                ledger,
+                simplified=simplified,
+                role_visibility=["CLINICIAN", "STUDENT", "PATIENT_MEDIATED"],
+                artifact_hashes=hashes,
+            )
+        elif tag == "hypothesis_ranking":
+            hyps = list(data.get("hypotheses") or [])
+            spec = build_hypothesis_ranking_spec(hyps, artifact_hashes=hashes)
+        elif tag == "reasoning_flow":
+            steps = list(data.get("reasoning_steps") or [])
+            spec = build_reasoning_flow_spec(steps, simplified=simplified, artifact_hashes=hashes)
+        elif tag == "penetrance_curve":
+            pts = list(data.get("penetrance_points") or [])
+            subj_age = data.get("subject_age")
+            spec = build_penetrance_curve_spec(
+                pts,
+                subject_age=float(subj_age) if isinstance(subj_age, (int, float)) else None,
+                artifact_hashes=hashes,
+            )
+        elif tag == "sankey":
+            flows = list(data.get("sankey_flows") or [])
+            spec = build_sankey_spec(flows, artifact_hashes=hashes)
+        elif tag == "risk_bar":
+            risks = list(data.get("risk_items") or [])
+            spec = build_risk_bar_spec(risks, artifact_hashes=hashes)
+        elif tag == "segregation_heatmap":
+            seg = dict(data.get("segregation") or {})
+            spec = build_segregation_heatmap_spec(
+                list(seg.get("individuals") or []),
+                list(seg.get("markers") or []),
+                list(seg.get("matrix") or []),
+                artifact_hashes=hashes,
+            )
+        elif tag == "kinship_heatmap":
+            km = dict(data.get("kinship") or {})
+            spec = build_kinship_heatmap_spec(
+                list(km.get("labels") or []),
+                list(km.get("numeric") or []),
+                list(km.get("fractions") or []),
+                artifact_hashes=hashes,
+            )
+        elif tag == "timeline":
+            evs = list(data.get("timeline_events") or [])
+            spec = build_timeline_spec(evs, artifact_hashes=hashes)
+        elif tag == "pooled_bar":
+            cnts = [(str(k), int(v)) for k, v in (data.get("pooled_counts") or [])]
+            spec = build_pooled_bar_spec(cnts, artifact_hashes=hashes)
+        else:  # comparison_table
+            cmp_cols_raw = list(data.get("table_columns") or [])
+            cols = [
+                TableColumn(**c) if isinstance(c, dict) else c
+                for c in (cmp_cols_raw or [{"key": "item", "label": "Item", "type": "string"}])
+            ]
+            rows = list(data.get("table_rows") or [])
+            spec = build_table_spec(
+                visual_id="comparison-table",
+                title=str(data.get("table_title") or "Structured Comparison Table"),
+                columns=cols,
+                rows=rows,
+                function_ids=["F071"] if intent == "T09" else ["F090"],
+                artifact_hashes=hashes,
+            )
+        raw_specs.append(spec)
+
+    final_specs = [
+        s.model_copy(update={"primary": idx == 0}) for idx, s in enumerate(raw_specs[:MAX_VISUALS_PER_ANSWER])
+    ]
+    return VisualPlan(visuals=final_specs, primary_id=final_specs[0].id if final_specs else None)
