@@ -1,4 +1,4 @@
-﻿"""Appendix B reference kernel tests â€” MUST pass unchanged (15 tests)."""
+"""Appendix B reference kernel tests — MUST pass unchanged (15 tests)."""
 
 from __future__ import annotations
 
@@ -231,3 +231,52 @@ async def test_required_failure_aborts_and_marks_rest_skipped() -> None:
     assert "F_AFTER" in skipped
 
 
+async def test_timeout_and_contract_violation_codes() -> None:
+    r = Registry()
+    r.register(spec("F_SLOW", ("ledger",), ("s",), timeout_ms=50), impl({"s": 1}, delay=0.5))
+    sink1 = SequencedSink("r1")
+    out = await Executor(r).run(
+        build_plan(r, ["F_SLOW"], Role.CLINICIAN, frozenset({"ledger"})), CTX, Blackboard({"ledger": {"n": 1}}), sink1
+    )
+    assert (
+        out.status == "failed"
+        and next(e for e in sink1.events if e.type is EventType.STEP_FAILED).data["error_code"] == "E_TIMEOUT"
+    )
+    r2 = Registry()
+    r2.register(spec("F_LIAR", ("ledger",), ("promised",)), impl({"other": 1}))
+    sink2 = SequencedSink("r1")
+    out2 = await Executor(r2).run(
+        build_plan(r2, ["F_LIAR"], Role.CLINICIAN, frozenset({"ledger"})), CTX, Blackboard({"ledger": {"n": 1}}), sink2
+    )
+    assert (
+        out2.status == "failed"
+        and next(e for e in sink2.events if e.type is EventType.STEP_FAILED).data["error_code"] == "E_CONTRACT"
+    )
+
+
+def test_blackboard_is_write_once_but_idempotent() -> None:
+    bb = Blackboard()
+    bb.put("k", {"a": 1}, "F1")
+    bb.put("k", {"a": 1}, "F2")  # same value: allowed
+    with pytest.raises(BlackboardConflict):
+        bb.put("k", {"a": 2}, "F3")
+
+
+# ---------- audit + sse ----------
+def test_audit_chain_detects_tampering() -> None:
+    chain = AuditChain()
+    for i in range(3):
+        chain.append({"event": "run", "n": i})
+    assert verify_chain(chain.entries)
+    e = list(chain.entries)
+    e[1] = AuditEntry(e[1].seq, {"event": "run", "n": 99}, e[1].prev_hash, e[1].hash)
+    assert not verify_chain(e)
+    assert not verify_chain([e[0], e[2]])  # deletion detected
+
+
+async def test_sse_frame_is_single_event_even_with_newlines_in_data() -> None:
+    sink = SequencedSink("r1")
+    await sink.emit(EventType.HEARTBEAT, {"msg": "line1\nline2\r\n\nevent: injected"})
+    frame = format_sse(sink.events[0])
+    assert frame.startswith("id: 1\nevent: heartbeat\ndata: ") and frame.endswith("\n\n")
+    assert frame.count("\n\n") == 1 and "\nevent: injected" not in frame
