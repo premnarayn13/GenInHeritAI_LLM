@@ -141,3 +141,93 @@ def test_plan_missing_initial_key_is_an_error() -> None:
 
 
 # ---------- executor ----------
+async def run(
+    reg: Registry, selected: list[str], cache: InMemoryCache | None = None
+) -> tuple[RunOutcome, list[object], Blackboard]:
+    plan = build_plan(reg, selected, Role.CLINICIAN, frozenset({"ledger"}))
+    sink = SequencedSink("r1")
+    bb = Blackboard({"ledger": {"n": 1}})
+    out = await Executor(reg, cache).run(plan, CTX, bb, sink)
+    return out, list(sink.events), bb
+
+
+async def test_happy_path_events_ordering_and_parallelism() -> None:
+    t0 = time.monotonic()
+    plan = build_plan(diamond(), ["F_D"], Role.CLINICIAN, frozenset({"ledger"}))
+    sink = SequencedSink("r1")
+    bb = Blackboard({"ledger": {"n": 1}})
+    out = await Executor(diamond()).run(plan, CTX, bb, sink)
+    events = sink.events
+    elapsed = time.monotonic() - t0
+    assert out.status == "completed" and bb.get("d") == 5
+    assert elapsed < 0.36, f"B and C must run concurrently, took {elapsed:.2f}s"
+    assert [e.seq for e in events] == list(range(1, len(events) + 1))
+    started = {e.data["function_id"]: e.seq for e in events if e.type is EventType.STEP_STARTED}
+    completed = {e.data["function_id"]: e.seq for e in events if e.type is EventType.STEP_COMPLETED}
+    assert set(started) == set(completed) == {"F_A", "F_B", "F_C", "F_D"}
+    assert all(started[f] < completed[f] for f in started)
+    assert completed["F_A"] < started["F_B"] and completed["F_B"] < started["F_D"] and completed["F_C"] < started["F_D"]
+
+
+async def test_cache_hit_skips_execution() -> None:
+    calls: list[str] = []
+    cache = InMemoryCache()
+    reg = diamond(calls)
+    await Executor(reg, cache).run(
+        build_plan(reg, ["F_D"], Role.CLINICIAN, frozenset({"ledger"})),
+        CTX,
+        Blackboard({"ledger": {"n": 1}}),
+        SequencedSink("r1"),
+    )
+    first = len(calls)
+    sink2 = SequencedSink("r1")
+    await Executor(reg, cache).run(
+        build_plan(reg, ["F_D"], Role.CLINICIAN, frozenset({"ledger"})),
+        CTX,
+        Blackboard({"ledger": {"n": 1}}),
+        sink2,
+    )
+    assert len(calls) == first, "second run must be served from cache"
+    assert all(e.data["cached"] for e in sink2.events if e.type is EventType.STEP_COMPLETED)
+
+
+async def test_degradable_failure_skips_dependents_and_hides_exception_text() -> None:
+    r = diamond()
+    r.register(
+        spec("F_X", ("a",), ("x",), degradable=True), impl({"x": 1}, exc=RuntimeError("patient name leaked here"))
+    )
+    r.register(spec("F_Y", ("x",), ("y",), degradable=True), impl({"y": 1}))
+    sink = SequencedSink("r1")
+    out = await Executor(r).run(
+        build_plan(r, ["F_D", "F_Y"], Role.CLINICIAN, frozenset({"ledger"})),
+        CTX,
+        Blackboard({"ledger": {"n": 1}}),
+        sink,
+    )
+    events = sink.events
+    assert out.status == "completed_degraded" and out.degraded == ("F_X",) and out.skipped == ("F_Y",)
+    wire = b"".join(canonical_json(e.data) for e in events)
+    assert b"patient name" not in wire
+    failed = next(e for e in events if e.type is EventType.STEP_FAILED)
+    assert failed.data["error_code"] == "E_INTERNAL" and failed.data["degraded"] is True
+
+
+async def test_required_failure_aborts_and_marks_rest_skipped() -> None:
+    r = diamond()
+    r.register(spec("F_Z", ("d",), ("z",)), impl({"z": 1}))
+    r.register(spec("F_BAD", ("a",), ("bad",)), impl({"bad": 1}, exc=FunctionError("E_TIER1")))
+    r.register(spec("F_AFTER", ("bad", "d"), ("after",)), impl({"after": 1}))
+    sink = SequencedSink("r1")
+    out = await Executor(r).run(
+        build_plan(r, ["F_AFTER", "F_Z"], Role.CLINICIAN, frozenset({"ledger"})),
+        CTX,
+        Blackboard({"ledger": {"n": 1}}),
+        sink,
+    )
+    events = sink.events
+    assert out.status == "failed" and "F_BAD" in out.failed
+    assert any(e.type is EventType.STEP_FAILED and e.data["error_code"] == "E_TIER1" for e in events)
+    skipped = {e.data["function_id"] for e in events if e.type is EventType.STEP_SKIPPED}
+    assert "F_AFTER" in skipped
+
+
