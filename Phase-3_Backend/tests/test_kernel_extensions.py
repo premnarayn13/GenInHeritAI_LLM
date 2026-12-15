@@ -145,3 +145,95 @@ async def test_slow_consumer_does_not_block_producer() -> None:
     assert consumed == list(range(1, 11))
 
 
+async def test_executor_budget_exceeded() -> None:
+    fake_clock_t = [0.0]
+
+    def fake_clock() -> float:
+        return fake_clock_t[0]
+
+    async def f1(
+        _ctx: RunContext, _params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        fake_clock_t[0] = 65.0
+        return {"a": 1}
+
+    async def f2(
+        _ctx: RunContext, _params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        return {"b": 2}
+
+    reg = Registry()
+    reg.register(
+        FunctionSpec(id="F_1", name="f1", op=Op.COMPUTE, roles=frozenset(Role), requires=("ledger",), provides=("a",)),
+        f1,
+    )
+    reg.register(
+        FunctionSpec(id="F_2", name="f2", op=Op.COMPUTE, roles=frozenset(Role), requires=("a",), provides=("b",)),
+        f2,
+    )
+    plan = build_plan(reg, ["F_2"], Role.CLINICIAN, frozenset({"ledger"}))
+    out = await Executor(reg, clock=fake_clock).run(
+        plan,
+        RunContext(run_id="r_b", role=Role.CLINICIAN, ledger_version="v1"),
+        Blackboard({"ledger": {"n": 1}}),
+        SequencedSink("r_b"),
+        budget_seconds=60.0,
+    )
+    assert out.status == "failed"
+    assert out.error_code == "E_BUDGET"
+    assert out.skipped == ("F_2",)
+
+
+async def test_executor_aborts_subsequent_unrelated_group_on_failure() -> None:
+    reg = Registry()
+
+    async def fail_fn(
+        _ctx: RunContext, _params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        raise RuntimeError("boom")
+
+    async def dep_fail(
+        _ctx: RunContext, _params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        return {"d": 1}
+
+    async def tail_fn(
+        _ctx: RunContext, _params: Mapping[str, JsonValue], _inputs: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        return {"t": 1}
+
+    reg.register(
+        FunctionSpec(
+            id="F_FAIL", name="f", op=Op.COMPUTE, roles=frozenset(Role), requires=("ledger",), provides=("a",)
+        ),
+        fail_fn,
+    )
+    reg.register(
+        FunctionSpec(id="F_DEP", name="d", op=Op.COMPUTE, roles=frozenset(Role), requires=("a",), provides=("d",)),
+        dep_fail,
+    )
+    reg.register(
+        FunctionSpec(id="F_TAIL", name="t", op=Op.COMPUTE, roles=frozenset(Role), requires=("d",), provides=("t",)),
+        tail_fn,
+    )
+    plan = build_plan(reg, ["F_TAIL"], Role.CLINICIAN, frozenset({"ledger"}))
+    out = await Executor(reg).run(
+        plan,
+        RunContext(run_id="r_abort", role=Role.CLINICIAN, ledger_version="v1"),
+        Blackboard({"ledger": {"n": 1}}),
+        SequencedSink("r_abort"),
+    )
+    assert out.status == "failed"
+    assert out.skipped == ("F_DEP", "F_TAIL")
+
+
+def test_canon_basemodel_set_and_unserialisable() -> None:
+    class SampleModel(BaseModel):
+        x: int
+
+    raw = canonical_json({"m": SampleModel(x=3), "s": {"b", "a"}})
+    assert b'"s":["a","b"]' in raw
+    with pytest.raises(TypeError, match="not canonicalisable"):
+        canonical_json({"bad": object()})
+
+
