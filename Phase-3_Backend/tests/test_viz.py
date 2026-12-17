@@ -101,3 +101,99 @@ def test_pooling_100pct_suppression_and_subtraction_defense() -> None:
         pool_and_suppress({"A": 1}, min_cell=1)
 
 
+def test_plotly_and_spec_security_validators() -> None:
+    dt = AccessibleDataTable(columns=[TableColumn(key="x", label="X")], rows=[["a"]])
+    prov = VisualProvenance(function_ids=["F093"])
+
+    # Valid PlotlySpec
+    valid = PlotlySpec(
+        id="ok",
+        title="Safe Plot",
+        alt_text="Safe chart",
+        data_table=dt,
+        provenance=prov,
+        role_visibility=["CLINICIAN"],
+        data=[{"type": "bar", "x": ["A"], "y": [1], "meta": {"token": "neutral_primary"}}],
+        layout={"title": {"text": "Safe"}},
+        config={"responsive": True},
+    )
+    assert valid.kind == "plotly"
+
+    # Reject raw hex colors
+    with pytest.raises(ValidationError, match="hex"):
+        PlotlySpec(
+            id="bad-hex",
+            title="Hex",
+            alt_text="Hex",
+            data_table=dt,
+            provenance=prov,
+            role_visibility=["CLINICIAN"],
+            data=[{"type": "bar", "x": ["A"], "y": [1], "marker": {"color": "#FF00AA"}}],
+        )
+
+    # Reject script / javascript URI / disallowed keys / > 512KB
+    with pytest.raises(ValidationError):
+        PlotlySpec(
+            id="bad-js",
+            title="JS",
+            alt_text="JS",
+            data_table=dt,
+            provenance=prov,
+            role_visibility=["CLINICIAN"],
+            data=[{"type": "bar", "hovertemplate": "javascript:alert(1)"}],
+        )
+    with pytest.raises(ValidationError):
+        PlotlySpec(
+            id="bad-key",
+            title="BadKey",
+            alt_text="BadKey",
+            data_table=dt,
+            provenance=prov,
+            role_visibility=["CLINICIAN"],
+            data=[{"type": "bar", "malicious_key": 1}],
+        )
+    with pytest.raises(ValidationError):
+        PlotlySpec(
+            id="bad-cfg",
+            title="BadCfg",
+            alt_text="BadCfg",
+            data_table=dt,
+            provenance=prov,
+            role_visibility=["CLINICIAN"],
+            data=[{"type": "bar", "x": [1], "y": [1]}],
+            config={"customScript": "x"},
+        )
+    big_x = list(range(120000))
+    with pytest.raises(ValidationError, match="512 KB"):
+        PlotlySpec(
+            id="too-big",
+            title="Big",
+            alt_text="Big",
+            data_table=dt,
+            provenance=prov,
+            role_visibility=["CLINICIAN"],
+            data=[{"type": "scatter", "x": big_x, "y": big_x}],
+        )
+
+    # Disallowed legend token and unsafe mermaid
+    with pytest.raises(ValidationError):
+        PedigreeLegendItem(token="#123456", label="Red")
+    with pytest.raises(ValidationError):
+        GraphSpec(
+            id="g",
+            title="G",
+            alt_text="G",
+            data_table=dt,
+            provenance=prov,
+            role_visibility=["CLINICIAN"],
+            nodes=[],
+            edges=[],
+            mermaid="A --> B[<script>alert(1)</script>]",
+        )
+
+    # VisualPlan primary validation
+    t = build_table_spec(visual_id="t1", title="T", columns=[TableColumn(key="k", label="K")], rows=[])
+    with pytest.raises(ValidationError):
+        VisualPlan(visuals=[t], primary_id=None)
+
+
