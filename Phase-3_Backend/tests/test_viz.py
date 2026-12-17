@@ -197,3 +197,150 @@ def test_plotly_and_spec_security_validators() -> None:
         VisualPlan(visuals=[t], primary_id=None)
 
 
+def test_selection_table_all_rows_and_role_limits() -> None:
+    ledger = _sample_ledger()
+    payload: dict[str, Any] = {
+        "ledger": ledger,
+        "hypotheses": [
+            {"id": "AD", "status": "LIKELY", "posterior": 0.72},
+            {"id": "AR", "status": "POSSIBLE", "posterior": 0.21},
+            {"id": "XLR", "status": "STRAINED", "posterior": 0.07},
+        ],
+        "reasoning_steps": [{"title": "Loaded Ledger"}, {"title": "Checked Rules"}, {"title": "Ranked Modes"}],
+        "penetrance_points": [
+            {"age": 20, "penetrance": 0.1, "ci_low": 0.05, "ci_high": 0.2, "n_at_risk": 50},
+            {"age": 40, "penetrance": 0.4, "ci_low": 0.3, "ci_high": 0.55, "n_at_risk": 30},
+            {"age": 60, "penetrance": 0.8, "ci_low": 0.65, "ci_high": 0.9, "n_at_risk": 10},
+        ],
+        "subject_age": 35,
+        "sankey_flows": [
+            {"source": "Parent AB", "target": "Child AB", "value": 0.5},
+            {"source": "Parent ab", "target": "Child ab", "value": 0.5},
+            {"source": "Child AB", "target": "Affected", "value": 0.45},
+        ],
+        "risk_items": [
+            {"label": "Child 1", "fraction": "1/2", "point": 0.5, "low": 0.4, "high": 0.6},
+            {"label": "Child 2", "fraction": "1/4", "point": 0.25, "low": 0.2, "high": 0.3},
+            {"label": "Child 3", "fraction": "1/8", "point": 0.125, "low": 0.1, "high": 0.15},
+        ],
+        "segregation": {
+            "individuals": ["I1", "II1", "II2"],
+            "markers": ["BRCA1", "HP:0003002"],
+            "matrix": [["VERIFIED_PRESENT", "PRESENT"], ["VERIFIED_PRESENT", "PRESENT"], ["VERIFIED_ABSENT", "ABSENT"]],
+        },
+        "kinship": {
+            "labels": ["I1", "I2", "II1"],
+            "numeric": [[0.5, 0.0, 0.25], [0.0, 0.5, 0.25], [0.25, 0.25, 0.5]],
+            "fractions": [["1/2", "0", "1/4"], ["0", "1/2", "1/4"], ["1/4", "1/4", "1/2"]],
+        },
+        "timeline_events": [
+            {"date": "2020-01", "entity": "II1", "event": "Onset"},
+            {"date": "2022-05", "entity": "II1", "event": "WES"},
+            {"date": "2024-02", "entity": "II1", "event": "Follow-up"},
+        ],
+        "pooled_counts": [("Gen1", 3), ("Gen2", 12), ("Gen3", 20)],
+    }
+
+    # T03 with >=3 individuals + >=2 hypotheses -> ranking, pedigree, flow (max 3)
+    plan_t03 = select_visuals(
+        intent="T03",
+        role="CLINICIAN",
+        data_shapes=VisualSelectionDataShapes(individual_count=6, non_impossible_hypotheses=3),
+        payload=payload,
+    )
+    assert len(plan_t03.visuals) == MAX_VISUALS_PER_ANSWER
+    assert {v.kind for v in plan_t03.visuals} == {"plotly", "pedigree", "graph"}
+
+    # T05 age penetrance
+    plan_pen = select_visuals(
+        intent="T05",
+        role="CLINICIAN",
+        data_shapes=VisualSelectionDataShapes(individual_count=6, has_age_penetrance=True),
+        payload=payload,
+    )
+    assert plan_pen.visuals[0].id == "penetrance-curve"
+
+    # T05 sankey
+    plan_san = select_visuals(
+        intent="T05",
+        role="CLINICIAN",
+        data_shapes=VisualSelectionDataShapes(individual_count=6, multi_stage_transmission=True),
+        payload=payload,
+    )
+    assert plan_san.visuals[0].id == "risk-sankey"
+
+    # T05 risk bar fallback -> TableSpec when <3 items
+    plan_thin = select_visuals(
+        intent="T05",
+        role="CLINICIAN",
+        data_shapes=VisualSelectionDataShapes(individual_count=2),
+        payload={"risk_items": [{"label": "Single", "fraction": "1/2", "point": 0.5}]},
+    )
+    assert plan_thin.visuals[0].kind == "table"
+
+    # T02 & T09 segregation heatmap + comparison table + timeline
+    plan_t09 = select_visuals(
+        intent="T09",
+        role="CLINICIAN",
+        data_shapes=VisualSelectionDataShapes(
+            individual_count=6, variant_or_phenotype_count=2, max_dated_events_per_person=3
+        ),
+        payload=payload,
+    )
+    assert any(v.id == "comparison-table" for v in plan_t09.visuals)
+    assert any(v.id == "segregation-heatmap" for v in plan_t09.visuals)
+
+    # T06 kinship heatmap
+    plan_t06 = select_visuals(
+        intent="T06",
+        role="CLINICIAN",
+        data_shapes=VisualSelectionDataShapes(individual_count=4, kinship_requested=True),
+        payload=payload,
+    )
+    assert plan_t06.visuals[0].id == "kinship-heatmap"
+
+    # T08 pooled bar + suppression
+    plan_t08 = select_visuals(
+        intent="T08",
+        role="RESEARCHER",
+        data_shapes=VisualSelectionDataShapes(individual_count=35, max_dated_events_per_person=3),
+        payload=payload,
+    )
+    # RESEARCHER NEVER receives per-person visuals (no pedigree, no timeline)
+    assert all(v.id not in ("pedigree-main", "timeline-events") for v in plan_t08.visuals)
+    assert plan_t08.visuals[0].id == "pooled-bar"
+
+    # PATIENT_MEDIATED receives simplified pedigree + STUDENT receives reasoning flow
+    plan_pm = select_visuals(
+        intent="T01",
+        role="PATIENT_MEDIATED",
+        data_shapes=VisualSelectionDataShapes(individual_count=6),
+        payload=payload,
+    )
+    assert plan_pm.visuals[0].kind == "pedigree"
+    assert len(plan_pm.visuals[0].legend) == 2
+
+    plan_student = select_visuals(
+        intent="T07",
+        role="STUDENT",
+        data_shapes=VisualSelectionDataShapes(individual_count=2),
+        payload=payload,
+    )
+    assert any(v.kind == "graph" for v in plan_student.visuals)
+
+    # Explicit user visual request forces fallback visual
+    plan_req = select_visuals(
+        intent="T07",
+        role="CLINICIAN",
+        data_shapes=VisualSelectionDataShapes(individual_count=1),
+        preferences={"want_visual": True},
+        payload=payload,
+    )
+    assert len(plan_req.visuals) == 1
+
+
+@given(
+    ind_perm=st.permutations(list(range(len(_sample_ledger()["individuals"])))),
+    edge_perm=st.permutations(list(range(len(_sample_ledger()["genomic_edges"])))),
+)
+@settings(max_examples=25)
