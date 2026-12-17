@@ -1,4 +1,4 @@
-﻿"""M8 tests: Visualization selection rules (Part 11.2), schema validators (512 KB, no hex/JS),
+"""M8 tests: Visualization selection rules (Part 11.2), schema validators (512 KB, no hex/JS),
 pedigree layout invariants via Hypothesis + 70-person performance budget (<150 ms), and k < 5 pooling.
 """
 
@@ -344,3 +344,69 @@ def test_selection_table_all_rows_and_role_limits() -> None:
     edge_perm=st.permutations(list(range(len(_sample_ledger()["genomic_edges"])))),
 )
 @settings(max_examples=25)
+def test_pedigree_layout_permutation_invariance_and_no_overlap(
+    ind_perm: list[int],
+    edge_perm: list[int],
+) -> None:
+    base = _sample_ledger()
+    shuffled = {
+        "family_id": base["family_id"],
+        "version": base["version"],
+        "individuals": [base["individuals"][i] for i in ind_perm],
+        "genomic_edges": [base["genomic_edges"][i] for i in edge_perm],
+        "variant_records": list(base["variant_records"]),
+    }
+
+    spec_base = layout_pedigree(base)
+    spec_shuf = layout_pedigree(shuffled)
+    assert json.dumps(spec_base.model_dump(mode="json"), sort_keys=True) == json.dumps(
+        spec_shuf.model_dump(mode="json"), sort_keys=True
+    )
+
+    coords = {(n.x, n.y) for n in spec_base.nodes}
+    assert len(coords) == len(spec_base.nodes)
+    node_by_id = {n.id: n for n in spec_base.nodes}
+    for edge in spec_base.edges:
+        p = node_by_id[edge.from_]
+        c = node_by_id[edge.to]
+        assert p.y < c.y
+    for cpl in spec_base.couples:
+        pa, pb = node_by_id[cpl.partner_a], node_by_id[cpl.partner_b]
+        assert pa.y == pb.y
+        assert abs(pa.x - pb.x) == 120
+    for n in spec_base.nodes:
+        assert spec_base.bounds.min_x <= n.x <= spec_base.bounds.max_x
+        assert spec_base.bounds.min_y <= n.y <= spec_base.bounds.max_y
+
+
+def test_70_person_pedigree_performance_under_150ms() -> None:
+    inds: list[dict[str, Any]] = []
+    edges: list[dict[str, str]] = []
+    # 3-generation 70-person family (14 roots/couples, 28 Gen2, 28 Gen3)
+    for i in range(14):
+        inds.append({"id": f"G1_{i}", "sex": "MALE" if i % 2 == 0 else "FEMALE", "affected_status": "UNAFFECTED"})
+    for j in range(28):
+        pid = f"G2_{j}"
+        inds.append(
+            {
+                "id": pid,
+                "sex": "MALE" if j % 2 == 0 else "FEMALE",
+                "affected_status": "AFFECTED" if j % 3 == 0 else "UNAFFECTED",
+            }
+        )
+        cidx = (j // 4) * 2
+        edges.append({"parent_id": f"G1_{cidx}", "child_id": pid, "edge_type": "NUCLEAR_FATHER"})
+        edges.append({"parent_id": f"G1_{cidx + 1}", "child_id": pid, "edge_type": "NUCLEAR_MOTHER"})
+    for k in range(28):
+        pid = f"G3_{k}"
+        inds.append({"id": pid, "sex": "FEMALE" if k % 2 else "MALE", "affected_status": "UNKNOWN"})
+        cidx = (k // 2) * 2
+        edges.append({"parent_id": f"G2_{cidx}", "child_id": pid, "edge_type": "NUCLEAR_FATHER"})
+        edges.append({"parent_id": f"G2_{cidx + 1}", "child_id": pid, "edge_type": "NUCLEAR_MOTHER"})
+
+    assert len(inds) == 70
+    t0 = time.perf_counter()
+    spec = layout_pedigree({"family_id": "perf70", "version": 1, "individuals": inds, "genomic_edges": edges})
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(spec.nodes) == 70
+    assert elapsed_ms < 150.0
