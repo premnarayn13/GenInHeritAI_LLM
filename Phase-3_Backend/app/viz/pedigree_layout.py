@@ -88,3 +88,48 @@ def _compute_generations(
     return gen
 
 
+def _ancestors(node: str, parents: dict[str, list[str]]) -> set[str]:
+    anc: set[str] = set()
+    q = deque(parents.get(node, []))
+    while q:
+        cur = q.popleft()
+        if cur not in anc:
+            anc.add(cur)
+            q.extend(parents.get(cur, []))
+    return anc
+
+
+def _order_generation_blocks(
+    gen_members: list[str],
+    spouse_pairs_in_gen: list[tuple[str, str]],
+    sort_key_fn: Any,
+    barycenter_fn: Any,
+) -> list[str]:
+    """Order members preserving contiguous couples (`partner_a` directly left of `partner_b`)."""
+    # Build disjoint couple blocks: greedily pair each member once (sorted deterministically)
+    used: set[str] = set()
+    blocks: list[list[str]] = []
+    for a, b in sorted(spouse_pairs_in_gen):
+        if a in used or b in used:
+            continue
+        used.add(a)
+        used.add(b)
+        pair_sorted = sorted([a, b], key=sort_key_fn)
+        blocks.append(pair_sorted)
+    # Any remaining partner involved in multi-partner link stays adjacent to best existing block if single
+    for u in sorted(gen_members, key=sort_key_fn):
+        if u not in used:
+            used.add(u)
+            blocks.append([u])
+
+    def _block_key(blk: list[str]) -> tuple[float, Any]:
+        scores = [barycenter_fn(m) for m in blk]
+        valid = [s for s in scores if s is not None]
+        bary = sum(valid) / len(valid) if valid else 1e9
+        min_key = min(sort_key_fn(m) for m in blk)
+        return (bary, min_key)
+
+    ordered_blocks = sorted(blocks, key=_block_key)
+    return [m for blk in ordered_blocks for m in blk]
+
+
