@@ -1,4 +1,4 @@
-﻿"""Builders for declarative Plotly, Graph, and Table visual specifications (Part 11.3, 11.5)."""
+"""Builders for declarative Plotly, Graph, and Table visual specifications (Part 11.3, 11.5)."""
 
 from __future__ import annotations
 
@@ -672,3 +672,44 @@ def build_pooled_bar_spec(
     )
 
 
+def build_table_spec(
+    *,
+    visual_id: str,
+    title: str,
+    columns: list[TableColumn],
+    rows: list[list[JsonValue]],
+    footnotes: list[str] | None = None,
+    function_ids: list[str] | None = None,
+    role_visibility: list[str] | None = None,
+    artifact_hashes: list[str] | None = None,
+    subtitle: str | None = None,
+) -> TableSpec:
+    """Build accessible structured TableSpec."""
+    data_table = AccessibleDataTable(columns=columns, rows=rows)
+    return TableSpec(
+        id=visual_id,
+        title=title,
+        subtitle=subtitle,
+        alt_text=f"{title}: table containing {len(rows)} row(s) and {len(columns)} column(s).",
+        data_table=data_table,
+        provenance=VisualProvenance(function_ids=function_ids or ["F090"], artifact_hashes=artifact_hashes or []),
+        role_visibility=role_visibility or ["CLINICIAN", "RESEARCHER", "STUDENT", "PATIENT_MEDIATED"],
+        columns=columns,
+        rows=rows,
+        footnotes=footnotes or [],
+    )
+
+
+VisualKindTag = Literal[
+    "pedigree",
+    "hypothesis_ranking",
+    "reasoning_flow",
+    "penetrance_curve",
+    "sankey",
+    "risk_bar",
+    "segregation_heatmap",
+    "kinship_heatmap",
+    "timeline",
+    "pooled_bar",
+    "comparison_table",
+]
