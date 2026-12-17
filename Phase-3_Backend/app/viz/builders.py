@@ -271,3 +271,144 @@ def build_penetrance_curve_spec(
     )
 
 
+def build_risk_bar_spec(
+    risk_items: list[dict[str, Any]],
+    *,
+    visual_id: str = "risk-bars",
+    role_visibility: list[str] | None = None,
+    artifact_hashes: list[str] | None = None,
+) -> PlotlySpec | TableSpec:
+    """Recurrence/carrier risk bar chart with uncertainty bounds (no truncated [0,1] y-axis)."""
+    if len(risk_items) < 3:
+        return build_table_spec(
+            visual_id=visual_id,
+            title="Genetic Risk Estimate Summary",
+            columns=[
+                TableColumn(key="label", label="Scenario", type="string"),
+                TableColumn(key="fraction", label="Exact Fraction", type="fraction"),
+                TableColumn(key="point", label="Point Estimate", type="number"),
+                TableColumn(key="bounds", label="Uncertainty Interval", type="string"),
+            ],
+            rows=[
+                [
+                    str(r.get("label", "")),
+                    str(r.get("fraction", "")),
+                    round(float(r.get("point", 0.0)), 4),
+                    f"[{float(r.get('low', r.get('point', 0.0))):.3f}, "
+                    f"{float(r.get('high', r.get('point', 0.0))):.3f}]",
+                ]
+                for r in risk_items
+            ],
+            footnotes=["Displayed as structured table because fewer than 3 risk scenarios were produced."],
+            function_ids=["F093"],
+            role_visibility=role_visibility or ["CLINICIAN", "STUDENT"],
+        )
+
+    labels = [str(r.get("label", "")) for r in risk_items]
+    points = [float(r.get("point", 0.0)) for r in risk_items]
+    err_plus = [max(0.0, float(r.get("high", p)) - p) for r, p in zip(risk_items, points, strict=True)]
+    err_minus = [max(0.0, p - float(r.get("low", p))) for r, p in zip(risk_items, points, strict=True)]
+    fracs = [str(r.get("fraction", "")) for r in risk_items]
+
+    data_table = AccessibleDataTable(
+        columns=[
+            TableColumn(key="label", label="Scenario", type="string"),
+            TableColumn(key="fraction", label="Exact Fraction", type="fraction"),
+            TableColumn(key="point", label="Probability", type="number"),
+        ],
+        rows=[[lbl, fr, round(pt, 4)] for lbl, fr, pt in zip(labels, fracs, points, strict=True)],
+    )
+
+    return PlotlySpec(
+        id=visual_id,
+        title="Genetic Risk Estimates with Uncertainty Bounds",
+        alt_text=f"Risk bar chart across {len(risk_items)} scenarios with lower and upper error bounds.",
+        data_table=data_table,
+        provenance=VisualProvenance(function_ids=["F051", "F093"], artifact_hashes=artifact_hashes or []),
+        role_visibility=role_visibility or ["CLINICIAN", "STUDENT"],
+        data=[
+            {
+                "type": "bar",
+                "x": list(labels),
+                "y": list(points),
+                "customdata": list(fracs),
+                "error_y": {"type": "data", "array": list(err_plus), "arrayminus": list(err_minus), "visible": True},
+                "hovertemplate": "%{x}<br>Risk: %{y:.4f} (Fraction: %{customdata})<extra></extra>",
+                "meta": {"color_token": UiToken.NEUTRAL_PRIMARY.value},
+            }
+        ],
+        layout={
+            "title": {"text": "Risk Estimates with Bounds"},
+            "xaxis": {"title": "Genetic Scenario"},
+            "yaxis": {"title": "Probability (proportion, 0 to 1)", "range": [0.0, 1.0]},
+            "hovermode": "closest",
+        },
+        config={"responsive": True, "displayModeBar": False},
+    )
+
+
+def build_sankey_spec(
+    flows: list[dict[str, Any]],
+    *,
+    visual_id: str = "risk-sankey",
+    role_visibility: list[str] | None = None,
+    artifact_hashes: list[str] | None = None,
+) -> PlotlySpec | TableSpec:
+    """Multi-stage Mendelian transmission Sankey: parents -> child genotype -> phenotype."""
+    if len(flows) < 3:
+        return build_table_spec(
+            visual_id=visual_id,
+            title="Multi-Stage Transmission Flow",
+            columns=[
+                TableColumn(key="source", label="Parent Genotype", type="string"),
+                TableColumn(key="target", label="Child State", type="string"),
+                TableColumn(key="prob", label="Probability", type="number"),
+            ],
+            rows=[[str(f.get("source", "")), str(f.get("target", "")), float(f.get("value", 0.0))] for f in flows],
+            footnotes=["Fewer than 3 transmission paths; tabular summary rendered."],
+            function_ids=["F093"],
+            role_visibility=role_visibility or ["CLINICIAN", "STUDENT"],
+        )
+
+    node_labels: list[str] = []
+    node_idx: dict[str, int] = {}
+    sources: list[int] = []
+    targets: list[int] = []
+    values: list[float] = []
+    for f in flows:
+        for ep in (str(f["source"]), str(f["target"])):
+            if ep not in node_idx:
+                node_idx[ep] = len(node_labels)
+                node_labels.append(ep)
+        sources.append(node_idx[str(f["source"])])
+        targets.append(node_idx[str(f["target"])])
+        values.append(float(f.get("value", 0.0)))
+
+    data_table = AccessibleDataTable(
+        columns=[
+            TableColumn(key="source", label="Source Stage", type="string"),
+            TableColumn(key="target", label="Target Stage", type="string"),
+            TableColumn(key="probability", label="Probability", type="number"),
+        ],
+        rows=[[str(f["source"]), str(f["target"]), float(f.get("value", 0.0))] for f in flows],
+    )
+
+    return PlotlySpec(
+        id=visual_id,
+        title="Multi-Stage Transmission Sankey",
+        alt_text=f"Sankey flow across {len(flows)} genotype-to-phenotype transmission pathways.",
+        data_table=data_table,
+        provenance=VisualProvenance(function_ids=["F093"], artifact_hashes=artifact_hashes or []),
+        role_visibility=role_visibility or ["CLINICIAN", "STUDENT"],
+        data=[
+            {
+                "type": "sankey",
+                "node": {"label": list(node_labels), "meta": {"color_token": UiToken.NEUTRAL_PRIMARY.value}},
+                "link": {"source": list(sources), "target": list(targets), "value": list(values)},
+            }
+        ],
+        layout={"title": {"text": "Parental Allele -> Child Genotype -> Phenotype Flow"}},
+        config={"responsive": True, "displayModeBar": False},
+    )
+
+
