@@ -412,3 +412,133 @@ def build_sankey_spec(
     )
 
 
+def build_segregation_heatmap_spec(
+    individuals: list[str],
+    markers: list[str],
+    matrix_states: list[list[str]],
+    *,
+    visual_id: str = "segregation-heatmap",
+    role_visibility: list[str] | None = None,
+    artifact_hashes: list[str] | None = None,
+) -> PlotlySpec | TableSpec:
+    """Segregation matrix of individuals x variants/phenotypes colored by epistemic state (F094)."""
+    if len(individuals) < 3 or len(markers) < 2:
+        return build_table_spec(
+            visual_id=visual_id,
+            title="Segregation Summary Table",
+            columns=[TableColumn(key="individual", label="Individual", type="string")]
+            + [TableColumn(key=m, label=m, type="state") for m in markers],
+            rows=[[ind, *[str(s) for s in row]] for ind, row in zip(individuals, matrix_states, strict=True)],
+            footnotes=["Segregation heatmap requires >=3 individuals and >=2 markers."],
+            function_ids=["F094"],
+            role_visibility=role_visibility or ["CLINICIAN", "STUDENT"],
+        )
+
+    state_score = {
+        "VERIFIED_ABSENT": 0.0,
+        "STRICT_UNKNOWN": 0.5,
+        "CONFLICTING": 0.75,
+        "VERIFIED_PRESENT": 1.0,
+    }
+    z = [[state_score.get(cell, 0.5) for cell in row] for row in matrix_states]
+    rows: list[list[JsonValue]] = [
+        [ind, *[str(cell) for cell in row]] for ind, row in zip(individuals, matrix_states, strict=True)
+    ]
+    data_table = AccessibleDataTable(
+        columns=[TableColumn(key="individual", label="Individual", type="string")]
+        + [TableColumn(key=m, label=m, type="state") for m in markers],
+        rows=rows,
+    )
+
+    return PlotlySpec(
+        id=visual_id,
+        title="Family Variant & Phenotype Segregation Matrix",
+        alt_text=f"Heatmap across {len(individuals)} individuals and {len(markers)} genomic/phenotypic markers.",
+        data_table=data_table,
+        provenance=VisualProvenance(function_ids=["F094"], artifact_hashes=artifact_hashes or []),
+        role_visibility=role_visibility or ["CLINICIAN", "STUDENT"],
+        data=[
+            {
+                "type": "heatmap",
+                "x": list(markers),
+                "y": list(individuals),
+                "z": [list(r) for r in z],
+                "text": [list(r) for r in matrix_states],
+                "zmin": 0.0,
+                "zmax": 1.0,
+                "hovertemplate": "Individual: %{y}<br>Marker: %{x}<br>Epistemic State: %{text}<extra></extra>",
+                "meta": {
+                    "token_scale": [
+                        "state_verified_absent",
+                        "state_unknown",
+                        "state_conflicting",
+                        "state_verified_present",
+                    ]
+                },
+            }
+        ],
+        layout={
+            "title": {"text": "Epistemic Segregation Matrix"},
+            "xaxis": {"title": "Variant / Phenotype Marker"},
+            "yaxis": {"title": "Individual"},
+        },
+        config={"responsive": True, "displayModeBar": False},
+    )
+
+
+def build_kinship_heatmap_spec(
+    labels: list[str],
+    numeric_matrix: list[list[float]],
+    fraction_matrix: list[list[str]],
+    *,
+    visual_id: str = "kinship-heatmap",
+    role_visibility: list[str] | None = None,
+    artifact_hashes: list[str] | None = None,
+) -> PlotlySpec | TableSpec:
+    """Kinship heatmap with exact Fraction strings in hover tooltips (F095)."""
+    if len(labels) < 3:
+        return build_table_spec(
+            visual_id=visual_id,
+            title="Pairwise Kinship Fractions",
+            columns=[TableColumn(key="pair", label="Relative Pair", type="string")]
+            + [TableColumn(key=lbl, label=lbl, type="fraction") for lbl in labels],
+            rows=[[lbl, *[str(fr) for fr in frow]] for lbl, frow in zip(labels, fraction_matrix, strict=True)],
+            footnotes=["Fewer than 3 individuals; exact kinship fractions displayed as table."],
+            function_ids=["F027", "F095"],
+            role_visibility=role_visibility or ["CLINICIAN", "STUDENT"],
+        )
+
+    data_table = AccessibleDataTable(
+        columns=[TableColumn(key="individual", label="Individual", type="string")]
+        + [TableColumn(key=lbl, label=lbl, type="fraction") for lbl in labels],
+        rows=[[lbl, *frow] for lbl, frow in zip(labels, fraction_matrix, strict=True)],
+    )
+    return PlotlySpec(
+        id=visual_id,
+        title="Pairwise Kinship Coefficient Heatmap",
+        alt_text=f"Pairwise Wright/Malecot kinship heatmap for {len(labels)} individuals with exact fractions.",
+        data_table=data_table,
+        provenance=VisualProvenance(function_ids=["F027", "F095"], artifact_hashes=artifact_hashes or []),
+        role_visibility=role_visibility or ["CLINICIAN", "STUDENT"],
+        data=[
+            {
+                "type": "heatmap",
+                "x": list(labels),
+                "y": list(labels),
+                "z": [list(row) for row in numeric_matrix],
+                "text": [list(row) for row in fraction_matrix],
+                "zmin": 0.0,
+                "zmax": 0.5,
+                "hovertemplate": "%{y} vs %{x}<br>Kinship phi: %{text} (%{z:.4f})<extra></extra>",
+                "meta": {"color_token": UiToken.NEUTRAL_PRIMARY.value},
+            }
+        ],
+        layout={
+            "title": {"text": "Kinship Coefficients (Exact Rational Arithmetic)"},
+            "xaxis": {"title": "Individual"},
+            "yaxis": {"title": "Individual"},
+        },
+        config={"responsive": True, "displayModeBar": False},
+    )
+
+
