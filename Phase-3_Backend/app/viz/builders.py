@@ -542,3 +542,133 @@ def build_kinship_heatmap_spec(
     )
 
 
+def build_timeline_spec(
+    events: list[dict[str, Any]],
+    *,
+    visual_id: str = "timeline-events",
+    role_visibility: list[str] | None = None,
+    artifact_hashes: list[str] | None = None,
+) -> PlotlySpec | TableSpec:
+    """Chronological clinical/testing timeline across individuals (F096)."""
+    if len(events) < 3:
+        return build_table_spec(
+            visual_id=visual_id,
+            title="Clinical & Testing Timeline",
+            columns=[
+                TableColumn(key="date", label="Year/Date", type="string"),
+                TableColumn(key="entity", label="Individual", type="string"),
+                TableColumn(key="event", label="Event", type="string"),
+            ],
+            rows=[[str(e.get("date", "")), str(e.get("entity", "")), str(e.get("event", ""))] for e in events],
+            footnotes=["Fewer than 3 dated events; presented as table."],
+            function_ids=["F096"],
+            role_visibility=role_visibility or ["CLINICIAN", "STUDENT"],
+        )
+
+    dates = [str(e.get("date", "")) for e in events]
+    entities = [str(e.get("entity", "")) for e in events]
+    labels = [str(e.get("event", "")) for e in events]
+    data_table = AccessibleDataTable(
+        columns=[
+            TableColumn(key="date", label="Date / Age", type="string"),
+            TableColumn(key="entity", label="Individual", type="string"),
+            TableColumn(key="event", label="Event Description", type="string"),
+        ],
+        rows=[[d, ent, lbl] for d, ent, lbl in zip(dates, entities, labels, strict=True)],
+    )
+    return PlotlySpec(
+        id=visual_id,
+        title="Clinical & Genomic Testing Timeline",
+        alt_text=f"Chronological timeline displaying {len(events)} clinical and assay events.",
+        data_table=data_table,
+        provenance=VisualProvenance(function_ids=["F096"], artifact_hashes=artifact_hashes or []),
+        role_visibility=role_visibility or ["CLINICIAN", "STUDENT"],
+        data=[
+            {
+                "type": "scatter",
+                "mode": "markers+text",
+                "x": list(dates),
+                "y": list(entities),
+                "text": list(labels),
+                "hovertemplate": "%{y} on %{x}<br>%{text}<extra></extra>",
+                "meta": {"color_token": UiToken.NEUTRAL_PRIMARY.value},
+            }
+        ],
+        layout={
+            "title": {"text": "Clinical & Genomic Event Timeline"},
+            "xaxis": {"title": "Date / Age (chronological)"},
+            "yaxis": {"title": "Individual"},
+        },
+        config={"responsive": True, "displayModeBar": False},
+    )
+
+
+def build_pooled_bar_spec(
+    counts: list[tuple[str, int]],
+    *,
+    min_cell: int = 5,
+    visual_id: str = "pooled-bar",
+    title: str = "Aggregated Counts (k >= 5 Cell Suppression Applied)",
+    x_title: str = "Stratum",
+    role_visibility: list[str] | None = None,
+    artifact_hashes: list[str] | None = None,
+) -> PlotlySpec | TableSpec:
+    """Grouped bar chart enforcing k < 5 and complementary cell suppression (Part 11.2/11.6)."""
+    pooled = pool_and_suppress(counts, min_cell=min_cell)
+    if len(pooled.bins) < 3:
+        return build_table_spec(
+            visual_id=visual_id,
+            title=title,
+            columns=[
+                TableColumn(key="bin", label=x_title, type="string"),
+                TableColumn(key="count", label="Count", type="string"),
+                TableColumn(key="suppressed", label="Suppressed (<5)", type="boolean"),
+            ],
+            rows=[[b.label, b.display, b.suppressed] for b in pooled.bins],
+            footnotes=[f"Total: {pooled.total_display}. Small-cell threshold k >= {min_cell}."],
+            function_ids=["F093"],
+            role_visibility=role_visibility or ["CLINICIAN", "RESEARCHER", "STUDENT"],
+        )
+
+    labels = [b.label for b in pooled.bins]
+    y_vals = [b.count if not b.suppressed else 0 for b in pooled.bins]
+    displays = [b.display for b in pooled.bins]
+    suppressed_flags = [b.suppressed for b in pooled.bins]
+    data_table = AccessibleDataTable(
+        columns=[
+            TableColumn(key="bin", label=x_title, type="string"),
+            TableColumn(key="count", label="Published Count", type="string"),
+            TableColumn(key="suppressed", label="Suppressed", type="boolean"),
+            TableColumn(key="complementary", label="Complementary Suppression", type="boolean"),
+        ],
+        rows=[[b.label, b.display, b.suppressed, b.complementary] for b in pooled.bins],
+    )
+    return PlotlySpec(
+        id=visual_id,
+        title=title,
+        subtitle=f"Cells with count < {min_cell} or complementary risk replaced with '<{min_cell}'",
+        alt_text=f"Aggregated bar chart across {len(pooled.bins)} strata with k>={min_cell} privacy suppression.",
+        data_table=data_table,
+        provenance=VisualProvenance(function_ids=["F093"], artifact_hashes=artifact_hashes or []),
+        role_visibility=role_visibility or ["CLINICIAN", "RESEARCHER", "STUDENT"],
+        data=[
+            {
+                "type": "bar",
+                "x": list(labels),
+                "y": list(y_vals),
+                "text": list(displays),
+                "customdata": list(suppressed_flags),
+                "hovertemplate": f"{x_title}: %{{x}}<br>Count: %{{text}} (suppressed=%{{customdata}})<extra></extra>",
+                "meta": {"color_token": UiToken.NEUTRAL_PRIMARY.value, "suppression_markers": list(suppressed_flags)},
+            }
+        ],
+        layout={
+            "title": {"text": title},
+            "xaxis": {"title": x_title},
+            "yaxis": {"title": "Count of Individuals (persons)"},
+            "hovermode": "closest",
+        },
+        config={"responsive": True, "displayModeBar": False},
+    )
+
+
