@@ -161,3 +161,113 @@ def build_reasoning_flow_spec(
     )
 
 
+def build_penetrance_curve_spec(
+    curve_points: list[dict[str, Any]],
+    *,
+    subject_age: float | None = None,
+    visual_id: str = "penetrance-curve",
+    role_visibility: list[str] | None = None,
+    artifact_hashes: list[str] | None = None,
+) -> PlotlySpec | TableSpec:
+    """Step-wise Kaplan-Meier cumulative penetrance with Greenwood CI & number-at-risk table."""
+    pts = sorted(curve_points, key=lambda p: float(p.get("age", 0.0)))
+    if len(pts) < 3:
+        return build_table_spec(
+            visual_id=visual_id,
+            title="Age-Dependent Penetrance",
+            columns=[
+                TableColumn(key="age", label="Age (years)", type="number"),
+                TableColumn(key="penetrance", label="Cumulative Penetrance", type="number"),
+                TableColumn(key="n_at_risk", label="Number at Risk", type="number"),
+            ],
+            rows=[[float(p.get("age", 0)), float(p.get("penetrance", 0.0)), int(p.get("n_at_risk", 0))] for p in pts],
+            footnotes=["Greenwood 95% CI requires at least 3 age intervals."],
+            function_ids=["F060", "F092"],
+            role_visibility=role_visibility or ["CLINICIAN", "STUDENT", "RESEARCHER"],
+        )
+
+    ages = [float(p["age"]) for p in pts]
+    pens = [float(p["penetrance"]) for p in pts]
+    lowers = [float(p.get("ci_low", max(0.0, float(p["penetrance"]) - 0.05))) for p in pts]
+    uppers = [float(p.get("ci_high", min(1.0, float(p["penetrance"]) + 0.05))) for p in pts]
+    at_risk = [int(p.get("n_at_risk", 0)) for p in pts]
+
+    data_table = AccessibleDataTable(
+        columns=[
+            TableColumn(key="age", label="Age (years)", type="number"),
+            TableColumn(key="penetrance", label="Cumulative Penetrance (fraction)", type="number"),
+            TableColumn(key="ci_low", label="95% CI Lower", type="number"),
+            TableColumn(key="ci_high", label="95% CI Upper", type="number"),
+            TableColumn(key="n_at_risk", label="Number at Risk", type="number"),
+        ],
+        rows=[
+            [a, round(pe, 4), round(lo, 4), round(hi, 4), nr]
+            for a, pe, lo, hi, nr in zip(ages, pens, lowers, uppers, at_risk, strict=True)
+        ],
+    )
+
+    traces: list[dict[str, JsonValue]] = [
+        {
+            "type": "scatter",
+            "mode": "lines",
+            "name": "Cumulative Penetrance (KM, 1 - S(t))",
+            "x": list(ages),
+            "y": list(pens),
+            "line": {"shape": "hv"},
+            "hovertemplate": "Age: %{x} yr<br>Penetrance: %{y:.3f}<extra></extra>",
+            "meta": {"color_token": UiToken.STATE_VERIFIED_PRESENT.value, "ci_formula": "Greenwood asymptotic 95% CI"},
+        },
+        {
+            "type": "scatter",
+            "mode": "lines",
+            "name": "Greenwood 95% CI Upper",
+            "x": list(ages),
+            "y": list(uppers),
+            "line": {"shape": "hv", "dash": "dot"},
+            "showlegend": True,
+        },
+        {
+            "type": "scatter",
+            "mode": "lines",
+            "name": "Greenwood 95% CI Lower",
+            "x": list(ages),
+            "y": list(lowers),
+            "fill": "tonexty",
+            "line": {"shape": "hv", "dash": "dot"},
+            "showlegend": True,
+        },
+    ]
+    annotations: list[dict[str, JsonValue]] = []
+    if subject_age is not None:
+        traces.append(
+            {
+                "type": "scatter",
+                "mode": "markers",
+                "name": "Consultand Age",
+                "x": [subject_age],
+                "y": [0.0],
+                "meta": {"color_token": UiToken.STATUS_STRAINED.value},
+            }
+        )
+        annotations.append({"x": subject_age, "y": 0.0, "text": f"Age {subject_age} yr"})
+
+    return PlotlySpec(
+        id=visual_id,
+        title="Cumulative Age-Dependent Penetrance Curve",
+        subtitle="Kaplan-Meier step estimate with Greenwood 95% CI (ASCII: F(t) = 1 - S(t))",
+        alt_text=f"Stepwise cumulative penetrance curve across {len(pts)} ages from {ages[0]} to {ages[-1]} years.",
+        data_table=data_table,
+        provenance=VisualProvenance(function_ids=["F060", "F092"], artifact_hashes=artifact_hashes or []),
+        role_visibility=role_visibility or ["CLINICIAN", "STUDENT", "RESEARCHER"],
+        data=traces,
+        layout={
+            "title": {"text": "Cumulative Penetrance (1 - S(t))"},
+            "xaxis": {"title": "Age (years)"},
+            "yaxis": {"title": "Cumulative Penetrance (proportion)", "range": [0.0, 1.0]},
+            "annotations": annotations,
+            "hovermode": "x unified",
+        },
+        config={"responsive": True, "displayModeBar": False},
+    )
+
+
