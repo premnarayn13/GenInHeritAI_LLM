@@ -132,3 +132,135 @@ async def upload_and_stage_ingestion(
         }
 
 
+async def get_ingestion_status(
+    container: AppContainer,
+    principal: Principal,
+    ingestion_id: str,
+) -> dict[str, Any]:
+    async with container.db.session() as session:
+        res = await session.execute(select(IngestionRow).where(IngestionRow.id == ingestion_id))
+        row = res.scalar_one_or_none()
+        if row is None:
+            raise ScopeError("Ingestion not found")
+        fam_res = await session.execute(select(FamilyRow).where(FamilyRow.id == row.family_id))
+        fam = fam_res.scalar_one()
+        scope = authorize(
+            principal,
+            family_id=row.family_id,
+            required_level=AccessLevel.WRITE,
+            allowed_roles=frozenset({"CLINICIAN", "ADMIN"}),
+            is_synthetic_family=fam.is_synthetic,
+        )
+        ing_repo = IngestionRepository(session, container.clock, container.ids)
+        issues = await ing_repo.list_issues(scope, ingestion_id=ingestion_id)
+        summary = json.loads(row.summary_json)
+        return {
+            "ingestion_id": row.id,
+            "family_id": row.family_id,
+            "status": row.status,
+            "format": row.format,
+            "sha256": row.sha256,
+            "resulting_version": row.resulting_version,
+            "issues": [
+                {"code": i.code, "severity": i.severity, "path": i.json_path, "message": i.message} for i in issues
+            ],
+            "diff": summary.get("diff", {}),
+            "stage_history": summary.get("stage_history", []),
+        }
+
+
+async def commit_ingestion(
+    container: AppContainer,
+    principal: Principal,
+    ingestion_id: str,
+    *,
+    expected_parent_version: int,
+) -> dict[str, Any]:
+    if principal.role not in ("CLINICIAN", "ADMIN"):
+        raise PolicyError("Only clinician or admin roles may commit ledger versions")
+
+    async with container.db.session() as session:
+        res = await session.execute(select(IngestionRow).where(IngestionRow.id == ingestion_id))
+        row = res.scalar_one_or_none()
+        if row is None:
+            raise ScopeError("Ingestion not found")
+        fam_res = await session.execute(select(FamilyRow).where(FamilyRow.id == row.family_id))
+        fam = fam_res.scalar_one()
+        scope = authorize(
+            principal,
+            family_id=row.family_id,
+            required_level=AccessLevel.WRITE,
+            allowed_roles=frozenset({"CLINICIAN", "ADMIN"}),
+            is_synthetic_family=fam.is_synthetic,
+        )
+        if row.status == "committed":
+            raise ConflictError("Ingestion already committed", code=ErrorCode.E_CONFLICT)
+        if row.status not in ("needs_review", "needs_data"):
+            raise ValidationError(f"Ingestion in state {row.status!r} cannot be committed")
+
+        summary = json.loads(row.summary_json)
+        norm = summary.get("normalized_ledger")
+        if not isinstance(norm, dict):
+            if row.payload_enc is None:
+                raise ValidationError("Missing encrypted ingestion payload")
+            led_repo = _ledger_repo(container, session)
+            dek = await led_repo.get_dek(scope)
+            raw_text = decrypt_field(row.payload_enc, dek, table="ingestions", column="payload_enc", row_id=row.id)
+            parsed = run_ingestion_pipeline(raw_text.encode("utf-8"), fmt=IngestionFormat(row.format))
+            norm = parsed.normalized_ledger or {}
+
+        inds = [{**ind, "pedigree_id": str(ind.get("pedigree_id") or ind["id"])} for ind in norm.get("individuals", [])]
+        led_repo = _ledger_repo(container, session)
+        ver_row = await led_repo.commit_version(
+            scope,
+            expected_parent_version=expected_parent_version,
+            individuals=inds,
+            genomic_edges=list(norm.get("genomic_edges", [])),
+            variant_records=list(norm.get("variant_records", [])),
+            phenotype_observations=list(norm.get("phenotype_observations", [])),
+            evidence_items=list(norm.get("evidence_items", [])),
+            ingestion_id=ingestion_id,
+        )
+
+        ing_repo = IngestionRepository(session, container.clock, container.ids)
+        await ing_repo.update_status_and_issues(
+            scope,
+            ingestion_id=ingestion_id,
+            status="committed",
+            summary=summary,
+            issues=[],
+            resulting_version=ver_row.version,
+        )
+        jobs = JobRepository(session, container.clock, container.ids)
+        await jobs.enqueue(
+            kind="insight_recompute",
+            payload={"family_id": row.family_id, "version": ver_row.version},
+            dedupe_key=f"ins:{row.family_id}:{ver_row.version}",
+        )
+        await jobs.enqueue(
+            kind="cache_invalidate",
+            payload={"family_id": row.family_id, "version": ver_row.version},
+            dedupe_key=f"inv:{row.family_id}:{ver_row.version}",
+        )
+        await AuditRepository(session, container.clock).append(
+            {
+                "actor_id": principal.user_id,
+                "actor_role": principal.role,
+                "family_id": row.family_id,
+                "action": "ingestion.committed",
+                "target_id": ingestion_id,
+                "ledger_version": ver_row.version,
+                "outcome": "committed",
+            }
+        )
+        await session.commit()
+        await container.notify(f"ing:{ingestion_id}")
+        return {
+            "ingestion_id": ingestion_id,
+            "family_id": row.family_id,
+            "status": "committed",
+            "version": ver_row.version,
+            "content_hash": ver_row.content_hash,
+        }
+
+
