@@ -1,4 +1,4 @@
-﻿"""Family, Ledger, Pedigree, Insights, and Property Graph service."""
+"""Family, Ledger, Pedigree, Insights, and Property Graph service."""
 
 from __future__ import annotations
 
@@ -215,3 +215,98 @@ async def get_family_pedigree(
     return spec.model_dump(mode="json", by_alias=True)
 
 
+async def get_family_insights(
+    container: AppContainer,
+    principal: Principal,
+    family_id: str,
+    *,
+    insight_type: str | None = None,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    fam, _ = await _load_family_and_release(container, principal, family_id)
+    scope = authorize(
+        principal,
+        family_id=family_id,
+        required_level=AccessLevel.READ,
+        is_synthetic_family=fam.is_synthetic,
+    )
+    if principal.role in ("RESEARCHER", "PATIENT_MEDIATED"):
+        return []
+    async with container.db.session() as session:
+        intel = IntelligenceRepository(session, container.clock, container.ids)
+        rows = await intel.list_insights(scope, status=status, insight_type=insight_type)
+        if not rows:
+            view = await _ledger_repo(container, session).get_ledger_view(scope)
+            pg = build_property_graph(view, knowledge=container.knowledge)
+            detected = run_all_detectors(pg, knowledge=container.knowledge)
+            return [
+                {
+                    "type": d.type,
+                    "title": d.title,
+                    "strength": d.strength,
+                    "status": d.status,
+                    "entities": list(d.entities),
+                    "evidence_ids": list(d.evidence_ids),
+                    "caveats": list(d.caveats),
+                }
+                for d in detected
+                if (insight_type is None or d.type == insight_type) and (status is None or d.status == status)
+            ]
+        return [
+            {
+                "id": r.id,
+                "type": r.type,
+                "strength": r.strength,
+                "status": r.status,
+                "ledger_version": r.ledger_version,
+                "detector_version": r.detector_version,
+            }
+            for r in rows
+        ]
+
+
+async def get_family_subgraph(
+    container: AppContainer,
+    principal: Principal,
+    family_id: str,
+    *,
+    center: str | None = None,
+    radius: int = 2,
+) -> dict[str, Any]:
+    if principal.role in ("RESEARCHER", "PATIENT_MEDIATED"):
+        raise PolicyError("Role not permitted to inspect individual property graph")
+    fam, _ = await _load_family_and_release(container, principal, family_id)
+    scope = authorize(
+        principal,
+        family_id=family_id,
+        required_level=AccessLevel.READ,
+        is_synthetic_family=fam.is_synthetic,
+    )
+    async with container.db.session() as session:
+        view = await _ledger_repo(container, session).get_ledger_view(scope)
+    pg = build_property_graph(view, knowledge=container.knowledge)
+    sub = query_subgraph(pg, center=center, radius=radius)
+    return sub.model_dump(mode="json")
+
+
+async def explain_graph_path(
+    container: AppContainer,
+    principal: Principal,
+    family_id: str,
+    *,
+    src: str,
+    dst: str,
+) -> list[dict[str, str]]:
+    if principal.role in ("RESEARCHER", "PATIENT_MEDIATED"):
+        raise PolicyError("Role not permitted to query evidence graph paths")
+    fam, _ = await _load_family_and_release(container, principal, family_id)
+    scope = authorize(
+        principal,
+        family_id=family_id,
+        required_level=AccessLevel.READ,
+        is_synthetic_family=fam.is_synthetic,
+    )
+    async with container.db.session() as session:
+        view = await _ledger_repo(container, session).get_ledger_view(scope)
+    pg = build_property_graph(view, knowledge=container.knowledge)
+    return shortest_evidence_path(pg, src=src, dst=dst)
