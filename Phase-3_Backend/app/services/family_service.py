@@ -115,3 +115,103 @@ async def get_family_summary(container: AppContainer, principal: Principal, fami
         }
 
 
+async def get_role_filtered_ledger(
+    container: AppContainer,
+    principal: Principal,
+    family_id: str,
+    *,
+    version: int | None = None,
+) -> dict[str, Any]:
+    fam, released = await _load_family_and_release(container, principal, family_id)
+    scope = authorize(
+        principal,
+        family_id=family_id,
+        required_level=AccessLevel.READ,
+        is_synthetic_family=fam.is_synthetic,
+    )
+    if principal.role == "PATIENT_MEDIATED" and not released:
+        raise PolicyError("Care team has not released this family record yet")
+
+    async with container.db.session() as session:
+        view = await _ledger_repo(container, session).get_ledger_view(scope, version=version)
+
+    if principal.role == "RESEARCHER":
+        counts: dict[str, int] = {}
+        for vr in view.get("variant_records", []):
+            g = str(vr.get("gene_symbol", "UNKNOWN")).upper()
+            counts[g] = counts.get(g, 0) + 1
+        return {
+            "family_id": family_id,
+            "version": view.get("version", fam.current_version),
+            "deidentified": True,
+            "pooled_gene_counts": pool_and_suppress(counts).model_dump(mode="json"),
+        }
+
+    if principal.role == "PATIENT_MEDIATED":
+        return {
+            "family_id": family_id,
+            "version": view.get("version", fam.current_version),
+            "released_view": True,
+            "individuals": [
+                {
+                    "label": str(i.get("pedigree_id") or i.get("id", "")),
+                    "affected_status": str(i.get("affected_status", "UNKNOWN")),
+                }
+                for i in view.get("individuals", [])
+            ],
+            "genomic_edges": list(view.get("genomic_edges", [])),
+        }
+
+    return view
+
+
+async def get_family_versions(container: AppContainer, principal: Principal, family_id: str) -> list[dict[str, Any]]:
+    fam, _ = await _load_family_and_release(container, principal, family_id)
+    scope = authorize(
+        principal,
+        family_id=family_id,
+        required_level=AccessLevel.READ,
+        is_synthetic_family=fam.is_synthetic,
+    )
+    async with container.db.session() as session:
+        rows = await _ledger_repo(container, session).list_versions(scope)
+        return [
+            {
+                "version": r.version,
+                "parent_version": r.parent_version,
+                "content_hash": r.content_hash,
+                "ingestion_id": r.ingestion_id,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in rows
+        ]
+
+
+async def get_family_pedigree(
+    container: AppContainer,
+    principal: Principal,
+    family_id: str,
+    *,
+    version: int | None = None,
+    focus: str | None = None,
+) -> dict[str, Any]:
+    if principal.role == "RESEARCHER":
+        raise PolicyError("Researcher role cannot inspect individual-level pedigrees")
+    fam, released = await _load_family_and_release(container, principal, family_id)
+    scope = authorize(
+        principal,
+        family_id=family_id,
+        required_level=AccessLevel.READ,
+        is_synthetic_family=fam.is_synthetic,
+    )
+    if principal.role == "PATIENT_MEDIATED" and not released:
+        raise PolicyError("Care team has not released this pedigree view yet")
+
+    async with container.db.session() as session:
+        view = await _ledger_repo(container, session).get_ledger_view(scope, version=version)
+
+    focus_ids = {focus} if focus else None
+    spec = layout_pedigree(view, simplified=(principal.role == "PATIENT_MEDIATED"), focus_ids=focus_ids)
+    return spec.model_dump(mode="json", by_alias=True)
+
+
