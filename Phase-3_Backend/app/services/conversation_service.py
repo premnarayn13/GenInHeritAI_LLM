@@ -1,4 +1,4 @@
-﻿"""Conversation management and encrypted cursor-paginated chat history service (Part 6)."""
+"""Conversation management and encrypted cursor-paginated chat history service (Part 6)."""
 
 from __future__ import annotations
 
@@ -118,3 +118,96 @@ async def get_conversation(
         }
 
 
+async def delete_conversation(
+    container: AppContainer,
+    principal: Principal,
+    conversation_id: str,
+) -> None:
+    async with container.db.session() as session:
+        c_res = await session.execute(select(ConversationRow).where(ConversationRow.id == conversation_id))
+        crow = c_res.scalar_one_or_none()
+        if crow is None:
+            raise ScopeError("Conversation not found")
+        fam_res = await session.execute(select(FamilyRow).where(FamilyRow.id == crow.family_id))
+        fam = fam_res.scalar_one()
+        scope = authorize(
+            principal,
+            family_id=crow.family_id,
+            required_level=AccessLevel.READ,
+            is_synthetic_family=fam.is_synthetic,
+        )
+        await ConversationRepository(session, container.clock, container.ids).delete_conversation(
+            scope, conversation_id=conversation_id
+        )
+        await session.commit()
+
+
+async def list_messages(
+    container: AppContainer,
+    principal: Principal,
+    conversation_id: str,
+    *,
+    after_seq: int = 0,
+    limit: int = 50,
+) -> dict[str, Any]:
+    async with container.db.session() as session:
+        c_res = await session.execute(select(ConversationRow).where(ConversationRow.id == conversation_id))
+        crow = c_res.scalar_one_or_none()
+        if crow is None:
+            raise ScopeError("Conversation not found")
+        fam_res = await session.execute(select(FamilyRow).where(FamilyRow.id == crow.family_id))
+        fam = fam_res.scalar_one()
+        scope = authorize(
+            principal,
+            family_id=crow.family_id,
+            required_level=AccessLevel.READ,
+            is_synthetic_family=fam.is_synthetic,
+        )
+        dek = await _ledger_repo(container, session).get_dek(scope)
+        items = await ConversationRepository(session, container.clock, container.ids).list_messages(
+            scope,
+            conversation_id=conversation_id,
+            dek=dek,
+            after_seq=after_seq,
+            limit=min(limit, 100),
+        )
+        next_cursor = items[-1]["seq"] if items else after_seq
+        return {"items": items, "next_cursor": next_cursor}
+
+
+async def search_conversation_metadata(
+    container: AppContainer,
+    principal: Principal,
+    family_id: str,
+    *,
+    conversation_id: str = "",
+    entity_query: str,
+) -> list[dict[str, Any]]:
+    async with container.db.session() as session:
+        fam_res = await session.execute(select(FamilyRow).where(FamilyRow.id == family_id))
+        fam = fam_res.scalar_one_or_none()
+        if fam is None:
+            raise ScopeError("Family not found")
+        scope = authorize(
+            principal,
+            family_id=family_id,
+            required_level=AccessLevel.READ,
+            is_synthetic_family=fam.is_synthetic,
+        )
+        repo = ConversationRepository(session, container.clock, container.ids)
+        convs = await repo.list_conversations(scope, limit=50)
+        target_ids = [conversation_id] if conversation_id else [c.id for c in convs]
+        rows = []
+        for cid in target_ids:
+            rows.extend(await repo.search_metadata(scope, conversation_id=cid, entity_token=entity_query))
+        return [
+            {
+                "id": r.id,
+                "conversation_id": r.conversation_id,
+                "seq": r.seq,
+                "author": r.author,
+                "run_id": r.run_id,
+                "entities": json.loads(r.entities_json),
+            }
+            for r in rows
+        ]
