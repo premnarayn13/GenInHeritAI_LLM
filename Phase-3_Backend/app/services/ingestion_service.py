@@ -1,4 +1,4 @@
-﻿"""Ingestion upload, 8-stage validation, review, optimistic commit, and reject service (Part 12)."""
+"""Ingestion upload, 8-stage validation, review, optimistic commit, and reject service (Part 12)."""
 
 from __future__ import annotations
 
@@ -264,3 +264,42 @@ async def commit_ingestion(
         }
 
 
+async def reject_ingestion(
+    container: AppContainer,
+    principal: Principal,
+    ingestion_id: str,
+) -> dict[str, Any]:
+    if principal.role not in ("CLINICIAN", "ADMIN"):
+        raise PolicyError("Only clinician or admin roles may reject ingestions")
+    async with container.db.session() as session:
+        res = await session.execute(select(IngestionRow).where(IngestionRow.id == ingestion_id))
+        row = res.scalar_one_or_none()
+        if row is None:
+            raise ScopeError("Ingestion not found")
+        fam_res = await session.execute(select(FamilyRow).where(FamilyRow.id == row.family_id))
+        fam = fam_res.scalar_one()
+        scope = authorize(
+            principal,
+            family_id=row.family_id,
+            required_level=AccessLevel.WRITE,
+            allowed_roles=frozenset({"CLINICIAN", "ADMIN"}),
+            is_synthetic_family=fam.is_synthetic,
+        )
+        ing_repo = IngestionRepository(session, container.clock, container.ids)
+        summary = json.loads(row.summary_json)
+        await ing_repo.update_status_and_issues(
+            scope, ingestion_id=ingestion_id, status="rejected", summary=summary, issues=[]
+        )
+        await AuditRepository(session, container.clock).append(
+            {
+                "actor_id": principal.user_id,
+                "actor_role": principal.role,
+                "family_id": row.family_id,
+                "action": "ingestion.rejected",
+                "target_id": ingestion_id,
+                "outcome": "rejected",
+            }
+        )
+        await session.commit()
+        await container.notify(f"ing:{ingestion_id}")
+        return {"ingestion_id": ingestion_id, "status": "rejected"}
