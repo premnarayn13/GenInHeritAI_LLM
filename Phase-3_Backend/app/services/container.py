@@ -1,4 +1,4 @@
-﻿"""Application DI container managing pools, models, clients, semaphores, and SSE conditions."""
+"""Application DI container managing pools, models, clients, semaphores, and SSE conditions."""
 
 from __future__ import annotations
 
@@ -132,3 +132,107 @@ class AppContainer:
         }
 
 
+def build_container(
+    settings: Settings,
+    *,
+    clock: Clock | None = None,
+    ids: IdProvider | None = None,
+    bie_override: BieClient | None = None,
+    model_override: ModelClient | None = None,
+    narrator_override: NarratorClient | None = None,
+    knowledge_override: KnowledgeClient | None = None,
+) -> AppContainer:
+    """Build dependency injection container cleanly from Settings."""
+    clk = clock or UtcClock()
+    idp = ids or UlidIdProvider()
+    engine = create_engine_from_settings(settings)
+    db = DatabaseManager(engine)
+    reg = build_full_registry()
+    sel = PlanSelector(settings.plans_dir / "plans.yaml", reg)
+    sel.validate_yaml_against_registry()
+
+    clf = IntentClassifier(settings.intent_weights_path)
+
+    bie_client: BieClient = (
+        bie_override
+        if bie_override is not None
+        else (InProcessBieClient() if settings.bie_mode == "inprocess" else MockBieClient())
+    )
+    model_client: ModelClient = (
+        model_override
+        if model_override is not None
+        else (
+            HttpModelClient(
+                base_url=settings.model_url,
+                connect_timeout_s=settings.model_connect_timeout_s,
+                read_timeout_s=settings.model_read_timeout_s,
+                clock=clk,
+            )
+            if settings.model_mode == "http"
+            else MockModelClient()
+        )
+    )
+    narrator_client: NarratorClient = (
+        narrator_override
+        if narrator_override is not None
+        else (
+            HttpNarratorClient(
+                base_url=settings.narrator_base_url,
+                model=settings.narrator_model,
+                api_key=settings.narrator_api_key.get_secret_value(),
+                allowed_hosts=tuple(settings.narrator_allowed_hosts),
+                timeout_s=settings.narrator_timeout_s,
+                clock=clk,
+            )
+            if settings.narrator_enabled and settings.narrator_provider != "mock"
+            else MockNarratorClient()
+        )
+    )
+    knowledge_client: KnowledgeClient = (
+        knowledge_override
+        if knowledge_override is not None
+        else FileKnowledgeClient(
+            manifest_path=settings.knowledge_manifest if settings.knowledge_manifest.exists() else None
+        )
+    )
+
+    priv_pem = settings.jwt_private_key
+    pub_keys = dict(settings.jwt_public_keys)
+    kid = settings.jwt_key_id
+    if not priv_pem and not pub_keys:
+        if settings.env.value == "prod":
+            raise ValueError("JWT keys must be configured in production")
+        priv_pem, pub_pem = _generate_dev_rsa_keys()
+        pub_keys = {kid: pub_pem}
+        _logger.warning("using_ephemeral_dev_rsa_keys", kid=kid)
+
+    return AppContainer(
+        settings=settings,
+        clock=clk,
+        ids=idp,
+        db=db,
+        registry=reg,
+        selector=sel,
+        classifier=clf,
+        bie=bie_client,
+        model=model_client,
+        narrator=narrator_client,
+        knowledge=knowledge_client,
+        cache=InMemoryCache(max_entries=1024),
+        login_throttle=LoginThrottle(clock=clk),
+        jwt_private_key=priv_pem,
+        jwt_public_keys=pub_keys,
+        jwt_key_id=kid,
+        jwt_algorithm=settings.jwt_algorithm,
+        run_semaphore=asyncio.Semaphore(settings.max_concurrent_runs),
+    )
+
+
+def apply_model_health_snapshot(container: AppContainer, data: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "bie_mode": container.settings.bie_mode,
+        "model_mode": container.settings.model_mode,
+        "narrator_enabled": container.settings.narrator_enabled,
+        "knowledge_snapshot_id": container.knowledge.snapshot_id,
+        **data,
+    }
