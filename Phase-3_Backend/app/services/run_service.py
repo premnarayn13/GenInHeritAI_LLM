@@ -288,3 +288,117 @@ async def _run_background_worker(
         container.active_run_tasks.pop(run_id, None)
 
 
+def _assemble_core_answer(
+    *,
+    run_id: str,
+    intent: str,
+    role: str,
+    plan_hash: str,
+    ledger_version: int,
+    question: str,
+    lv: dict[str, Any],
+    bb_state: dict[str, Any],
+    visuals: list[dict[str, Any]],
+    insights: list[dict[str, Any]],
+    degraded_reasons: list[str],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Build unfiltered CoreAnswer + claim provenance rows from Blackboard execution results."""
+    hyps = list((bb_state.get("lattice") or {}).get("hypotheses") or [])
+    verified: list[dict[str, Any]] = []
+    claims: list[dict[str, Any]] = []
+    db_claims: list[dict[str, Any]] = []
+    unknowns: list[dict[str, Any]] = []
+    inferred: list[dict[str, Any]] = []
+
+    for idx, vr in enumerate(lv.get("variant_records", [])[:10]):
+        st = str(vr.get("epistemic_state", "STRICT_UNKNOWN"))
+        iid = str(vr.get("individual_id", ""))
+        gene = str(vr.get("gene_symbol", ""))
+        ev_id = str(vr.get("evidence_id") or "")
+        if st in ("VERIFIED_PRESENT", "VERIFIED_ABSENT"):
+            cid = f"claim_{len(claims) + 1}_{run_id.replace('-', '_')}"
+            stmt = f"{iid} carries {gene} with verified state {st}"
+            verified.append({"id": f"v_{idx}", "individual_id": iid, "gene": gene, "epistemic_state": st})
+            claims.append(
+                {
+                    "claim_id": cid,
+                    "individual_id": iid,
+                    "gene": gene,
+                    "status": st,
+                    "statement": stmt,
+                    "values": [float(h.get("posterior", 0.0)) for h in hyps[:1] if isinstance(h, dict)],
+                    "evidence_ids": [ev_id] if ev_id else [],
+                }
+            )
+            db_claims.append(
+                {
+                    "id": cid,
+                    "kind": "verified",
+                    "text": stmt,
+                    "confidence": {"value": 1.0, "basis": "T1_verified"},
+                    "evidence_links": (
+                        [{"ref_type": "evidence", "ref_id": ev_id, "ledger_version": ledger_version}] if ev_id else []
+                    ),
+                }
+            )
+        else:
+            unknowns.append({"id": f"u_{idx}", "individual_id": iid, "gene": gene, "resolution": "targeted testing"})
+
+    for u in bb_state.get("untested_individuals", []) or []:
+        if isinstance(u, dict):
+            unknowns.append(
+                {
+                    "id": f"untested_{u.get('individual_id', '')}",
+                    "individual_id": str(u.get("individual_id", "")),
+                    "resolution": "targeted genetic testing",
+                }
+            )
+
+    for h in hyps:
+        if isinstance(h, dict) and h.get("status") != "IMPOSSIBLE":
+            inferred.append(
+                {
+                    "id": f"hyp_{h.get('id', '')}",
+                    "label": str(h.get("id", "")),
+                    "posterior": float(h.get("posterior", 0.0)),
+                }
+            )
+
+    rec_tests = list((bb_state.get("recommended_test") or {}).get("recommendations") or [])
+    top_h = str((bb_state.get("lattice") or {}).get("top_hypothesis") or "")
+    headline = (
+        f"{intent} decision support summary: leading mode {top_h}"
+        if top_h
+        else f"{intent} decision support summary for ledger v{ledger_version}"
+    )
+
+    counts_by_gene: dict[str, int] = {}
+    for vr in lv.get("variant_records", []):
+        g = str(vr.get("gene_symbol", "UNKNOWN")).upper()
+        counts_by_gene[g] = counts_by_gene.get(g, 0) + 1
+
+    core: dict[str, Any] = {
+        "run_id": run_id,
+        "status": "completed_degraded" if degraded_reasons else "completed",
+        "intent": intent,
+        "role": role,
+        "plan_hash": plan_hash,
+        "ledger_version": ledger_version,
+        "headline": headline,
+        "question_intent": intent,
+        "claims": claims,
+        "verified": verified,
+        "inferred": inferred,
+        "unknown": unknowns,
+        "hypotheses": hyps,
+        "recommended_tests": rec_tests,
+        "visuals": visuals,
+        "insights": insights,
+        "caveats": list(degraded_reasons),
+        "citations": sorted({ev for c in claims for ev in c.get("evidence_ids", [])}),
+        "aggregate_counts": counts_by_gene,
+        "disclaimer": DECISION_SUPPORT_DISCLAIMER,
+    }
+    return core, db_claims
+
+
