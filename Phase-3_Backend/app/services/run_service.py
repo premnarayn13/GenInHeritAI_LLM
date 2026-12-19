@@ -966,3 +966,60 @@ async def get_run_answer(container: AppContainer, principal: Principal, run_id: 
         return await RunRepository(session, container.clock, container.ids).get_answer(scope, run_id=run_id, dek=dek)
 
 
+async def clarify_run(
+    container: AppContainer,
+    principal: Principal,
+    run_id: str,
+    *,
+    choice: str,
+) -> dict[str, Any]:
+    async with container.db.session() as session:
+        res = await session.execute(select(RunRow).where(RunRow.id == run_id))
+        r = res.scalar_one_or_none()
+        if r is None:
+            raise ScopeError("Run not found")
+        fam_res = await session.execute(select(FamilyRow).where(FamilyRow.id == r.family_id))
+        fam = fam_res.scalar_one()
+        acc_res = await session.execute(
+            select(FamilyAccessRow).where(
+                FamilyAccessRow.family_id == fam.id, FamilyAccessRow.user_id == principal.user_id
+            )
+        )
+        acc = acc_res.scalar_one_or_none()
+        released_view = True if principal.role == "ADMIN" else bool(acc and acc.released_view)
+        scope = authorize(
+            principal, family_id=r.family_id, required_level=AccessLevel.READ, is_synthetic_family=fam.is_synthetic
+        )
+        rr = RunRepository(session, container.clock, container.ids)
+        row = await rr.get_run(scope, run_id=run_id)
+        if row.status != "awaiting_clarification":
+            raise ConflictError("Run is not awaiting clarification", code=ErrorCode.E_CONFLICT)
+        await rr.update_run_state(
+            scope,
+            run_id=run_id,
+            status="planning",
+            clarification_count=row.clarification_count + 1,
+        )
+        await session.commit()
+        conv_id = row.conversation_id
+        fam_synth = fam.is_synthetic
+
+    clarified_intent = choice if choice in {i.value for i in Intent} else Intent.T01.value
+    task = asyncio.create_task(
+        _execute_run_lifecycle(
+            container,
+            scope,
+            principal,
+            run_id,
+            conv_id,
+            choice,
+            {},
+            fam_synth,
+            released_view,
+            clarified_intent=clarified_intent,
+        )
+    )
+    container.active_run_tasks[run_id] = task
+    return {"run_id": run_id, "status": "planning"}
+
+
