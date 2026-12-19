@@ -1,4 +1,4 @@
-﻿"""Run orchestration lifecycle: understand, clarify, plan, execute DAG, visualise, compose, stream & export."""
+"""Run orchestration lifecycle: understand, clarify, plan, execute DAG, visualise, compose, stream & export."""
 
 from __future__ import annotations
 
@@ -909,7 +909,7 @@ async def _execute_run_lifecycle(
         await container.notify(run_id)
         RUNS_TOTAL.labels(intent=intent_enum.value, role=role_enum.value, status=final_status).inc()
         RUN_DURATION_SECONDS.observe(time.monotonic() - t0)
-    except Exception as exc:  # noqa: BLE001 â€” background run boundary must persist failed state & emit event
+    except Exception as exc:  # noqa: BLE001 — background run boundary must persist failed state & emit event
         _logger.error("run_execution_failed", run_id=run_id, error_type=type(exc).__name__)
         async with container.event_lock_for(run_id), container.db.session() as session:
             rr = RunRepository(session, container.clock, container.ids)
@@ -1049,3 +1049,59 @@ async def cancel_run(container: AppContainer, principal: Principal, run_id: str)
     return {"run_id": run_id, "status": "cancelling"}
 
 
+async def export_run(
+    container: AppContainer,
+    principal: Principal,
+    run_id: str,
+    *,
+    fmt: str,
+) -> tuple[bytes, str]:
+    if fmt not in ("json", "csv", "fhir"):
+        raise ValidationError("Export format must be json, csv, or fhir")
+    async with container.db.session() as session:
+        res = await session.execute(select(RunRow).where(RunRow.id == run_id))
+        r = res.scalar_one_or_none()
+        if r is None:
+            raise ScopeError("Run not found")
+        fam_res = await session.execute(select(FamilyRow).where(FamilyRow.id == r.family_id))
+        fam = fam_res.scalar_one()
+        scope = authorize(
+            principal, family_id=r.family_id, required_level=AccessLevel.READ, is_synthetic_family=fam.is_synthetic
+        )
+        led = _ledger_repo(container, session)
+        dek = await led.get_dek(scope)
+        bundle = await RunRepository(session, container.clock, container.ids).get_answer(scope, run_id=run_id, dek=dek)
+        snap = await led.get_ledger_view(scope, version=r.ledger_version) if principal.role != "RESEARCHER" else None
+        await AuditRepository(session, container.clock).append(
+            {
+                "actor_id": principal.user_id,
+                "actor_role": principal.role,
+                "family_id": r.family_id,
+                "action": "run.exported",
+                "target_id": run_id,
+                "ledger_version": r.ledger_version,
+                "outcome": fmt,
+            }
+        )
+        await session.commit()
+    fmt_lit = cast(Literal["json", "csv", "fhir"], fmt)
+    return export_format_bytes(bundle, fmt=fmt_lit, ledger_snapshot=snap, role=cast(Any, principal.role))
+
+
+async def get_claim_provenance(container: AppContainer, principal: Principal, claim_id: str) -> dict[str, Any]:
+    from app.store.models import ClaimRow
+
+    async with container.db.session() as session:
+        c_res = await session.execute(select(ClaimRow).where(ClaimRow.id == claim_id))
+        crow = c_res.scalar_one_or_none()
+        if crow is None:
+            raise ScopeError("Claim not found")
+        fam_res = await session.execute(select(FamilyRow).where(FamilyRow.id == crow.family_id))
+        fam = fam_res.scalar_one()
+        scope = authorize(
+            principal, family_id=crow.family_id, required_level=AccessLevel.READ, is_synthetic_family=fam.is_synthetic
+        )
+        dek = await _ledger_repo(container, session).get_dek(scope)
+        return await RunRepository(session, container.clock, container.ids).get_claim_provenance(
+            scope, claim_id=claim_id, dek=dek
+        )
