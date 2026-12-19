@@ -137,3 +137,120 @@ class _NarratorClientBridge:
         return await self._inner.narrate(anon, self._role)
 
 
+async def create_and_start_run(
+    container: AppContainer,
+    principal: Principal,
+    conversation_id: str,
+    *,
+    question: str,
+    idempotency_key: str,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate, enforce admission/idempotency/scope, persist queued run, and spawn background task."""
+    if not container.accepting_runs:
+        raise AppError(ErrorCode.E_INTERRUPTED, "Server shutting down; not accepting new runs")
+
+    opts = dict(options or {})
+    unknown_opts = set(opts) - _ALLOWED_OPTIONS
+    if unknown_opts:
+        raise ValidationError(f"Unsupported run option keys: {sorted(unknown_opts)}")
+
+    clean_q = sanitize_user_text(question, max_length=2000)
+
+    if container.queued_count >= container.settings.run_queue_size:
+        raise AppError(ErrorCode.E_RATE, "Run queue is full", retry_after=5)
+    if container.active_user_runs.get(principal.user_id, 0) >= container.settings.max_runs_per_user:
+        raise AppError(ErrorCode.E_RATE, "Per-user active run limit reached", retry_after=5)
+
+    async with container.db.session() as session:
+        c_res = await session.execute(select(ConversationRow).where(ConversationRow.id == conversation_id))
+        crow = c_res.scalar_one_or_none()
+        if crow is None:
+            raise ScopeError("Conversation not found")
+        fam_res = await session.execute(select(FamilyRow).where(FamilyRow.id == crow.family_id))
+        fam = fam_res.scalar_one()
+        acc_res = await session.execute(
+            select(FamilyAccessRow).where(
+                FamilyAccessRow.family_id == fam.id,
+                FamilyAccessRow.user_id == principal.user_id,
+            )
+        )
+        acc = acc_res.scalar_one_or_none()
+        released_view = True if principal.role == "ADMIN" else bool(acc and acc.released_view)
+
+        scope = authorize(
+            principal,
+            family_id=crow.family_id,
+            required_level=AccessLevel.READ,
+            is_synthetic_family=fam.is_synthetic,
+        )
+        conv_repo = ConversationRepository(session, container.clock, container.ids)
+        await conv_repo.get_conversation(scope, conversation_id=conversation_id)
+
+        run_repo = RunRepository(session, container.clock, container.ids)
+        run, replayed = await run_repo.create_run(
+            scope,
+            conversation_id=conversation_id,
+            ledger_version=fam.current_version,
+            idempotency_key=idempotency_key,
+            request_payload={"conversation_id": conversation_id, "question": clean_q, "options": opts},
+        )
+        if replayed:
+            await session.commit()
+            return {
+                "run_id": run.id,
+                "status": run.status,
+                "status_url": f"/v1/runs/{run.id}",
+                "events_url": f"/v1/runs/{run.id}/events",
+                "replayed": True,
+            }
+
+        dek = await _ledger_repo(container, session).get_dek(scope)
+        await conv_repo.append_message(
+            scope,
+            conversation_id=conversation_id,
+            author="user",
+            plaintext=clean_q,
+            dek=dek,
+            entities={},
+            run_id=run.id,
+        )
+        await AuditRepository(session, container.clock).append(
+            {
+                "actor_id": principal.user_id,
+                "actor_role": principal.role,
+                "family_id": fam.id,
+                "action": "run.created",
+                "target_id": run.id,
+                "ledger_version": fam.current_version,
+                "outcome": "queued",
+            }
+        )
+        await session.commit()
+
+    container.queued_count += 1
+    container.active_user_runs[principal.user_id] = container.active_user_runs.get(principal.user_id, 0) + 1
+    task = asyncio.create_task(
+        _run_background_worker(
+            container,
+            scope,
+            principal,
+            run.id,
+            conversation_id,
+            clean_q,
+            opts,
+            fam.is_synthetic,
+            released_view,
+        ),
+        name=f"run-{run.id}",
+    )
+    container.active_run_tasks[run.id] = task
+    return {
+        "run_id": run.id,
+        "status": "queued",
+        "status_url": f"/v1/runs/{run.id}",
+        "events_url": f"/v1/runs/{run.id}/events",
+        "replayed": False,
+    }
+
+
