@@ -1023,3 +1023,29 @@ async def clarify_run(
     return {"run_id": run_id, "status": "planning"}
 
 
+async def cancel_run(container: AppContainer, principal: Principal, run_id: str) -> dict[str, Any]:
+    async with container.db.session() as session:
+        res = await session.execute(select(RunRow).where(RunRow.id == run_id))
+        r = res.scalar_one_or_none()
+        if r is None:
+            raise ScopeError("Run not found")
+        fam_res = await session.execute(select(FamilyRow).where(FamilyRow.id == r.family_id))
+        fam = fam_res.scalar_one()
+        scope = authorize(
+            principal, family_id=r.family_id, required_level=AccessLevel.READ, is_synthetic_family=fam.is_synthetic
+        )
+        row = await RunRepository(session, container.clock, container.ids).get_run(scope, run_id=run_id)
+        container.cancel_flag_for(run_id).set()
+        if row.status in ("queued", "awaiting_clarification"):
+            async with container.event_lock_for(run_id), container.db.session() as c_sess:
+                c_rr = RunRepository(c_sess, container.clock, container.ids)
+                await c_rr.update_run_state(scope, run_id=run_id, status="cancelled")
+                await c_rr.append_event(
+                    scope, run_id=run_id, event_type=EventType.RUN_CANCELLED.value, data={"status": "cancelled"}
+                )
+                await c_sess.commit()
+            await container.notify(run_id)
+            return {"run_id": run_id, "status": "cancelled"}
+    return {"run_id": run_id, "status": "cancelling"}
+
+
