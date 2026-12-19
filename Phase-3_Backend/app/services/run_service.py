@@ -402,3 +402,525 @@ def _assemble_core_answer(
     return core, db_claims
 
 
+async def _execute_run_lifecycle(
+    container: AppContainer,
+    scope: AccessScope,
+    principal: Principal,
+    run_id: str,
+    conversation_id: str,
+    question: str,
+    options: dict[str, Any],
+    is_synthetic: bool,
+    released_view: bool,
+    *,
+    clarified_intent: str | None = None,
+) -> None:
+    t0 = time.monotonic()
+    cancel_ev = container.cancel_flag_for(run_id)
+    role_enum = Role.CLINICIAN if principal.role == "ADMIN" else Role(principal.role)
+
+    try:
+        async with container.db.session() as session:
+            run_repo = RunRepository(session, container.clock, container.ids)
+            await run_repo.update_run_state(scope, run_id=run_id, status="planning")
+            await session.commit()
+        await _emit(
+            container,
+            scope,
+            run_id,
+            EventType.RUN_STARTED,
+            {"role": role_enum.value, "conversation_id": conversation_id},
+        )
+        await _emit(container, scope, run_id, EventType.PHASE_STARTED, {"phase": "admit"})
+
+        if role_enum == Role.PATIENT_MEDIATED and not released_view:
+            unrel_bundle: dict[str, Any] = {
+                "run_id": run_id,
+                "status": "completed",
+                "intent": "T01",
+                "role": role_enum.value,
+                "plan_hash": "unreleased",
+                "ledger_version": 0,
+                "headline": "Care team release required",
+                "narrative": "Your care team has not released this result yet.",
+                "claims": [],
+                "verified": [],
+                "inferred": [],
+                "unknown": [],
+                "hypotheses": [],
+                "recommended_tests": [],
+                "visuals": [],
+                "insights": [],
+                "caveats": ["unreleased_view"],
+                "citations": [],
+                "disclaimer": DECISION_SUPPORT_DISCLAIMER,
+            }
+            async with container.event_lock_for(run_id), container.db.session() as session:
+                dek = await _ledger_repo(container, session).get_dek(scope)
+                rr = RunRepository(session, container.clock, container.ids)
+                await rr.save_answer(scope, run_id=run_id, bundle=unrel_bundle, core=unrel_bundle, claims=[], dek=dek)
+                await rr.update_run_state(
+                    scope,
+                    run_id=run_id,
+                    status="completed",
+                    intent="T01",
+                    intent_confidence=1.0,
+                    plan_hash="unreleased",
+                )
+                await rr.append_event(
+                    scope, run_id=run_id, event_type=EventType.ANSWER_READY.value, data={"bundle": unrel_bundle}
+                )
+                await rr.append_event(
+                    scope, run_id=run_id, event_type=EventType.RUN_COMPLETED.value, data={"status": "completed"}
+                )
+                await session.commit()
+            await container.notify(run_id)
+            return
+
+        # Load family ledger, session entities & prior turn intent/slots
+        async with container.db.session() as session:
+            fam_repo = _ledger_repo(container, session)
+            fam = await fam_repo.get_family(scope)
+            lv: dict[str, Any] = (
+                await fam_repo.get_ledger_view(scope)
+                if fam.current_version > 0
+                else {
+                    "family_id": fam.id,
+                    "version": 0,
+                    "individuals": [],
+                    "genomic_edges": [],
+                    "evidence_items": [],
+                    "variant_records": [],
+                    "phenotype_observations": [],
+                }
+            )
+            conv_repo = ConversationRepository(session, container.clock, container.ids)
+            sess_rows = await conv_repo.load_session_entities(scope, conversation_id=conversation_id)
+            prev_run_res = await session.execute(
+                select(RunRow)
+                .where(
+                    RunRow.conversation_id == conversation_id,
+                    RunRow.id != run_id,
+                    RunRow.status.in_(("completed", "completed_degraded")),
+                )
+                .order_by(RunRow.created_at.desc())
+                .limit(1)
+            )
+            prev_run_row = prev_run_res.scalar_one_or_none()
+            prev_intent = prev_run_row.intent if prev_run_row is not None else None
+            prev_msg_res = await session.execute(
+                select(MessageRow)
+                .where(MessageRow.conversation_id == conversation_id, MessageRow.author == "assistant")
+                .order_by(MessageRow.seq.desc())
+                .limit(1)
+            )
+            prev_msg_row = prev_msg_res.scalar_one_or_none()
+            prev_slots: dict[str, Any] | None = (
+                json.loads(prev_msg_row.entities_json)
+                if prev_msg_row is not None and prev_msg_row.entities_json
+                else None
+            )
+
+        ledger_ver = int(lv.get("version", 0))
+        inds: list[dict[str, Any]] = [x for x in lv.get("individuals", []) if isinstance(x, dict)]
+        var_recs = list(lv.get("variant_records", []))
+        phen_obs = list(lv.get("phenotype_observations", []))
+        ind_sex = {str(i["id"]): str(i.get("sex", "UNKNOWN")) for i in inds if "id" in i}
+        prior_salience = [
+            SessionEntityState(
+                slot_kind=r.slot_kind,
+                entity_ref=r.entity_ref,
+                last_turn_seq=r.last_turn_seq,
+                salience=r.salience,
+                sex=ind_sex.get(r.entity_ref, "UNKNOWN"),
+            )
+            for r in sess_rows
+        ]
+        current_turn = max((r.last_turn_seq for r in sess_rows), default=0) + 1
+
+        # Phase: understand
+        await _emit(container, scope, run_id, EventType.PHASE_STARTED, {"phase": "understand"})
+        if clarified_intent is not None:
+            intent_enum = Intent(clarified_intent)
+            clf_conf = 1.0
+            needs_clarif = False
+        else:
+            clf = container.classifier.classify(question)
+            intent_enum = clf.primary_intent
+            clf_conf = clf.confidence
+            needs_clarif = clf.clarification_required
+
+        extracted = extract_entities(question, lv)
+        fu_slots, fu_resolutions, fu_clarify = resolve_followup(
+            question,
+            extracted,
+            prior_salience,
+            previous_intent=prev_intent,
+            previous_slots=prev_slots,
+            current_intent=intent_enum.value,
+        )
+        intent_override = fu_slots.get("intent_override")
+        if (
+            clarified_intent is None
+            and isinstance(intent_override, str)
+            and intent_override in {i.value for i in Intent}
+        ):
+            intent_enum = Intent(intent_override)
+            clf_conf = max(clf_conf, 0.85)
+            needs_clarif = False
+        merged_individuals: list[str] = [str(x) for x in (fu_slots.get("individuals") or extracted.individuals)]
+        merged_genes: list[str] = [str(x) for x in (fu_slots.get("genes") or extracted.genes)]
+        merged_variants: list[str] = [str(x) for x in (fu_slots.get("variants") or extracted.variants)]
+        merged_hpos: list[str] = [str(x) for x in (fu_slots.get("hpo_ids") or extracted.hpo_ids)]
+        merged_entities: dict[str, Any] = {
+            "individuals": merged_individuals,
+            "genes": merged_genes,
+            "variants": merged_variants,
+            "phenotypes": merged_hpos,
+            "resolutions": fu_resolutions,
+        }
+        await _emit(
+            container,
+            scope,
+            run_id,
+            EventType.ENTITIES_RESOLVED,
+            {"entities": merged_entities, "resolutions": fu_resolutions},
+        )
+
+        # Save updated entity salience
+        new_salience = update_salience(
+            prior_salience,
+            {
+                "person": merged_individuals,
+                "gene": merged_genes,
+                "variant": merged_variants,
+                "phenotype": merged_hpos,
+            },
+            turn_seq=current_turn,
+            sex_by_person=ind_sex,
+        )
+        async with container.db.session() as session:
+            await ConversationRepository(session, container.clock, container.ids).save_session_entities(
+                scope,
+                conversation_id=conversation_id,
+                entities=[s.model_dump() for s in new_salience],
+            )
+            await session.commit()
+
+        # Check ambiguous clarification gate (unless Out-of-Scope or already clarified)
+        if clarified_intent is None and intent_enum != Intent.OUT_OF_SCOPE and (needs_clarif or fu_clarify):
+            sent_clarif = False
+            async with container.event_lock_for(run_id), container.db.session() as session:
+                rr = RunRepository(session, container.clock, container.ids)
+                cur_run = await rr.get_run(scope, run_id=run_id)
+                if cur_run.clarification_count < 2:
+                    await rr.update_run_state(
+                        scope,
+                        run_id=run_id,
+                        status="awaiting_clarification",
+                        intent=intent_enum.value,
+                        intent_confidence=clf_conf,
+                    )
+                    await rr.append_event(
+                        scope,
+                        run_id=run_id,
+                        event_type=EventType.CLARIFICATION_REQUESTED.value,
+                        data={
+                            "prompt": "Please clarify which analysis or individual you meant:",
+                            "options": [
+                                {"id": "T01", "label": "Recall family facts"},
+                                {"id": "T03", "label": "Deduce inheritance pattern"},
+                                {"id": "T05", "label": "Estimate recurrence risk"},
+                            ],
+                        },
+                    )
+                    await session.commit()
+                    sent_clarif = True
+            if sent_clarif:
+                await container.notify(run_id)
+                return
+
+        # Handle OUT_OF_SCOPE cleanly without specialist functions
+        if intent_enum == Intent.OUT_OF_SCOPE:
+            oos_bundle: dict[str, Any] = {
+                "run_id": run_id,
+                "status": "completed",
+                "intent": Intent.OUT_OF_SCOPE.value,
+                "role": role_enum.value,
+                "plan_hash": "out_of_scope",
+                "ledger_version": ledger_ver,
+                "headline": "Request outside decision-support scope",
+                "narrative": (
+                    "This assistant provides genetic inheritance decision support "
+                    "and cannot provide clinical diagnosis or medication dosing."
+                ),
+                "claims": [],
+                "verified": [],
+                "inferred": [],
+                "unknown": [],
+                "hypotheses": [],
+                "recommended_tests": [],
+                "visuals": [],
+                "insights": [],
+                "caveats": ["out_of_scope"],
+                "citations": [],
+                "disclaimer": DECISION_SUPPORT_DISCLAIMER,
+            }
+            async with container.event_lock_for(run_id), container.db.session() as session:
+                dek = await _ledger_repo(container, session).get_dek(scope)
+                rr = RunRepository(session, container.clock, container.ids)
+                await rr.save_answer(scope, run_id=run_id, bundle=oos_bundle, core=oos_bundle, claims=[], dek=dek)
+                await rr.update_run_state(
+                    scope,
+                    run_id=run_id,
+                    status="completed",
+                    intent=Intent.OUT_OF_SCOPE.value,
+                    intent_confidence=clf_conf,
+                    plan_hash="out_of_scope",
+                )
+                await rr.append_event(
+                    scope, run_id=run_id, event_type=EventType.ANSWER_READY.value, data={"bundle": oos_bundle}
+                )
+                await rr.append_event(
+                    scope, run_id=run_id, event_type=EventType.RUN_COMPLETED.value, data={"status": "completed"}
+                )
+                await session.commit()
+            await container.notify(run_id)
+            return
+
+        # Compute intelligence graph flags & insights for planner
+        pg = build_property_graph(lv, knowledge=container.knowledge)
+        detected_insights = run_all_detectors(pg, knowledge=container.knowledge)
+        pflags = extract_planner_flags(detected_insights, lv)
+        family_state: dict[str, Any] = {**pflags, "mvc_failed": not inds}
+
+        # Phase: plan
+        await _emit(container, scope, run_id, EventType.PHASE_STARTED, {"phase": "plan"})
+        sel_res = container.selector.select(
+            role=role_enum,
+            intent=intent_enum,
+            entities=merged_entities,
+            family_state=family_state,
+            user_flags={
+                "deep_mode": bool(options.get("deep_mode", False)),
+                "want_export": bool(options.get("want_export", False)),
+                "want_chart": bool(options.get("want_visual", False)),
+            },
+            question=question,
+        )
+        if sel_res.plan is None:
+            raise AppError(ErrorCode.E_CONTRACT, "Plan selector failed to construct an execution plan")
+        plan = sel_res.plan
+        PLAN_SIZE.observe(len(sel_res.selected_ids))
+
+        async with container.db.session() as session:
+            await RunRepository(session, container.clock, container.ids).update_run_state(
+                scope,
+                run_id=run_id,
+                status="running",
+                intent=intent_enum.value,
+                intent_confidence=clf_conf,
+                plan_hash=plan.plan_hash,
+                plan_json=plan.model_dump_json(),
+            )
+            await session.commit()
+
+        await _emit(
+            container,
+            scope,
+            run_id,
+            EventType.PLAN_CREATED,
+            {
+                "plan_hash": plan.plan_hash,
+                "selected": list(sel_res.selected_ids),
+                "reasons": dict(sel_res.reasons),
+                "groups": [list(g) for g in plan.groups],
+            },
+        )
+
+        # Phase: execute & verify
+        await _emit(container, scope, run_id, EventType.PHASE_STARTED, {"phase": "execute"})
+        budget = (
+            container.settings.deep_run_budget_seconds
+            if options.get("deep_mode")
+            else container.settings.run_budget_seconds
+        )
+        initial_bb: dict[str, JsonValue] = {
+            "principal": {
+                "user_id": principal.user_id,
+                "role": role_enum.value,
+                "family_scopes": list(principal.family_scopes),
+            },
+            "question": question,
+            "intent": {"label": intent_enum.value, "confidence": clf_conf},
+            "entities": cast(JsonValue, merged_entities),
+            "family_context": {
+                "family_id": fam.id,
+                "ledger_version": ledger_ver,
+                "is_synthetic": is_synthetic,
+                "released_view": released_view,
+            },
+            "ledger_view": cast(JsonValue, lv),
+            "insight_flags": cast(JsonValue, pflags),
+            "role_policy": {"role": role_enum.value},
+            "session_context": {"conversation_id": conversation_id},
+        }
+        bb = Blackboard(initial=initial_bb)
+        ctx = RunContext(
+            run_id=run_id,
+            role=role_enum,
+            ledger_version=str(ledger_ver),
+            services=container.client_services_map(),
+        )
+        sink = _ServiceEventSink(container, scope, run_id)
+        outcome = await Executor(container.registry, cache=container.cache).run(
+            plan, ctx, bb, sink, cancel_event=cancel_ev, budget_seconds=float(budget)
+        )
+
+        if outcome.status == "cancelled":
+            async with container.event_lock_for(run_id), container.db.session() as session:
+                rr = RunRepository(session, container.clock, container.ids)
+                await rr.update_run_state(scope, run_id=run_id, status="cancelled")
+                await rr.append_event(
+                    scope, run_id=run_id, event_type=EventType.RUN_CANCELLED.value, data={"status": "cancelled"}
+                )
+                await session.commit()
+            await container.notify(run_id)
+            RUNS_TOTAL.labels(intent=intent_enum.value, role=role_enum.value, status="cancelled").inc()
+            return
+
+        if outcome.status == "failed":
+            err_code = outcome.error_code or ErrorCode.E_INTERNAL.value
+            async with container.event_lock_for(run_id), container.db.session() as session:
+                rr = RunRepository(session, container.clock, container.ids)
+                await rr.update_run_state(scope, run_id=run_id, status="failed", error_code=err_code)
+                await rr.append_event(
+                    scope, run_id=run_id, event_type=EventType.RUN_FAILED.value, data={"error_code": err_code}
+                )
+                await session.commit()
+            await container.notify(run_id)
+            RUNS_TOTAL.labels(intent=intent_enum.value, role=role_enum.value, status="failed").inc()
+            return
+
+        degraded = list(outcome.degraded)
+        bb_keys = bb.keys()
+        bb_state: dict[str, Any] = {
+            k: bb.get(k)
+            for k in (
+                "lattice",
+                "posteriors",
+                "untested_individuals",
+                "recommended_test",
+                "recurrence",
+                "km_curve",
+                "kinship_matrix",
+            )
+            if k in bb_keys
+        }
+
+        # Phase: visualise
+        await _emit(container, scope, run_id, EventType.PHASE_STARTED, {"phase": "visualise"})
+        lattice_raw = bb_state.get("lattice")
+        lattice_dict = lattice_raw if isinstance(lattice_raw, dict) else {}
+        hyps = list(lattice_dict.get("hypotheses") or [])
+        shapes = VisualSelectionDataShapes(
+            individual_count=len(inds),
+            non_impossible_hypotheses=sum(1 for h in hyps if isinstance(h, dict) and h.get("status") != "IMPOSSIBLE"),
+            has_age_penetrance=bool(bb_state.get("km_curve")),
+            variant_or_phenotype_count=len(var_recs) + len(phen_obs),
+            kinship_requested=bool(bb_state.get("kinship_matrix")),
+        )
+        vis_plan = select_visuals(
+            intent=intent_enum.value,
+            role=role_enum.value,
+            data_shapes=shapes,
+            entities=merged_entities,
+            preferences={"want_visual": bool(options.get("want_visual", False))},
+            payload={"ledger": lv, "hypotheses": hyps},
+        )
+        vis_dicts = [v.model_dump(mode="json", by_alias=True) for v in vis_plan.visuals]
+        for v in vis_dicts:
+            await _emit(container, scope, run_id, EventType.VISUAL_READY, {"visual": v})
+
+        # Phase: compose (core -> F099 -> F102 -> F100/F101 -> F103 -> DB)
+        await _emit(container, scope, run_id, EventType.PHASE_STARTED, {"phase": "compose"})
+        insights_out = [
+            {"type": ins.type, "title": ins.title, "strength": ins.strength, "status": ins.status}
+            for ins in detected_insights
+            if ins.status == "active"
+        ]
+        core, db_claims = _assemble_core_answer(
+            run_id=run_id,
+            intent=intent_enum.value,
+            role=role_enum.value,
+            plan_hash=plan.plan_hash,
+            ledger_version=ledger_ver,
+            question=question,
+            lv=lv,
+            bb_state=bb_state,
+            visuals=vis_dicts,
+            insights=insights_out if role_enum not in (Role.RESEARCHER, Role.PATIENT_MEDIATED) else [],
+            degraded_reasons=degraded,
+        )
+        filtered = apply_role_policy_filter(core, role_enum.value)
+        cited = attach_citations(filtered)
+        narrative_text, _ = await generate_verified_narrative(
+            cited,
+            narrator_client=_NarratorClientBridge(container.narrator, role_enum.value),
+            enable_external_narrator=(container.settings.narrator_enabled and is_synthetic),
+        )
+        cited["narrative"] = narrative_text
+        await _emit(container, scope, run_id, EventType.NARRATIVE_DELTA, {"text": narrative_text})
+
+        final_status = "completed_degraded" if degraded else "completed"
+        cited["status"] = final_status
+        async with container.event_lock_for(run_id), container.db.session() as session:
+            dek = await _ledger_repo(container, session).get_dek(scope)
+            rr = RunRepository(session, container.clock, container.ids)
+            await rr.save_answer(scope, run_id=run_id, bundle=cited, core=core, claims=db_claims, dek=dek)
+            await ConversationRepository(session, container.clock, container.ids).append_message(
+                scope,
+                conversation_id=conversation_id,
+                author="assistant",
+                plaintext=narrative_text,
+                dek=dek,
+                entities=merged_entities,
+                run_id=run_id,
+            )
+            await rr.update_run_state(scope, run_id=run_id, status=final_status)
+            await AuditRepository(session, container.clock).append(
+                {
+                    "actor_id": principal.user_id,
+                    "actor_role": role_enum.value,
+                    "family_id": fam.id,
+                    "action": "run.completed",
+                    "target_id": run_id,
+                    "plan_hash": plan.plan_hash,
+                    "ledger_version": ledger_ver,
+                    "outcome": final_status,
+                }
+            )
+            await rr.append_event(scope, run_id=run_id, event_type=EventType.ANSWER_READY.value, data={"bundle": cited})
+            await rr.append_event(
+                scope, run_id=run_id, event_type=EventType.RUN_COMPLETED.value, data={"status": final_status}
+            )
+            await session.commit()
+
+        await container.notify(run_id)
+        RUNS_TOTAL.labels(intent=intent_enum.value, role=role_enum.value, status=final_status).inc()
+        RUN_DURATION_SECONDS.observe(time.monotonic() - t0)
+    except Exception as exc:  # noqa: BLE001 â€” background run boundary must persist failed state & emit event
+        _logger.error("run_execution_failed", run_id=run_id, error_type=type(exc).__name__)
+        async with container.event_lock_for(run_id), container.db.session() as session:
+            rr = RunRepository(session, container.clock, container.ids)
+            await rr.update_run_state(scope, run_id=run_id, status="failed", error_code=ErrorCode.E_INTERNAL.value)
+            await rr.append_event(
+                scope,
+                run_id=run_id,
+                event_type=EventType.RUN_FAILED.value,
+                data={"error_code": ErrorCode.E_INTERNAL.value},
+            )
+            await session.commit()
+        await container.notify(run_id)
+
+
