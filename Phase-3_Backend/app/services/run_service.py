@@ -254,3 +254,37 @@ async def create_and_start_run(
     }
 
 
+async def _run_background_worker(
+    container: AppContainer,
+    scope: AccessScope,
+    principal: Principal,
+    run_id: str,
+    conversation_id: str,
+    question: str,
+    options: dict[str, Any],
+    is_synthetic: bool,
+    released_view: bool,
+) -> None:
+    try:
+        async with container.run_semaphore:
+            container.queued_count = max(0, container.queued_count - 1)
+            await _execute_run_lifecycle(
+                container,
+                scope,
+                principal,
+                run_id,
+                conversation_id,
+                question,
+                options,
+                is_synthetic,
+                released_view,
+            )
+    finally:
+        cur = container.active_user_runs.get(principal.user_id, 1) - 1
+        if cur <= 0:
+            container.active_user_runs.pop(principal.user_id, None)
+        else:
+            container.active_user_runs[principal.user_id] = cur
+        container.active_run_tasks.pop(run_id, None)
+
+
