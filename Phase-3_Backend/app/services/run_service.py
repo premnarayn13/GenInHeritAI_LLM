@@ -924,3 +924,45 @@ async def _execute_run_lifecycle(
         await container.notify(run_id)
 
 
+async def get_run_status(container: AppContainer, principal: Principal, run_id: str) -> dict[str, Any]:
+    async with container.db.session() as session:
+        res = await session.execute(select(RunRow).where(RunRow.id == run_id))
+        r = res.scalar_one_or_none()
+        if r is None:
+            raise ScopeError("Run not found")
+        fam_res = await session.execute(select(FamilyRow).where(FamilyRow.id == r.family_id))
+        fam = fam_res.scalar_one()
+        scope = authorize(
+            principal, family_id=r.family_id, required_level=AccessLevel.READ, is_synthetic_family=fam.is_synthetic
+        )
+        row = await RunRepository(session, container.clock, container.ids).get_run(scope, run_id=run_id)
+        return {
+            "run_id": row.id,
+            "conversation_id": row.conversation_id,
+            "family_id": row.family_id,
+            "role": row.role,
+            "intent": row.intent,
+            "intent_confidence": row.intent_confidence,
+            "status": row.status,
+            "plan_hash": row.plan_hash,
+            "ledger_version": row.ledger_version,
+            "error_code": row.error_code,
+            "plan": json.loads(row.plan_json) if row.plan_json else None,
+        }
+
+
+async def get_run_answer(container: AppContainer, principal: Principal, run_id: str) -> dict[str, Any]:
+    async with container.db.session() as session:
+        res = await session.execute(select(RunRow).where(RunRow.id == run_id))
+        r = res.scalar_one_or_none()
+        if r is None:
+            raise ScopeError("Run not found")
+        fam_res = await session.execute(select(FamilyRow).where(FamilyRow.id == r.family_id))
+        fam = fam_res.scalar_one()
+        scope = authorize(
+            principal, family_id=r.family_id, required_level=AccessLevel.READ, is_synthetic_family=fam.is_synthetic
+        )
+        dek = await _ledger_repo(container, session).get_dek(scope)
+        return await RunRepository(session, container.clock, container.ids).get_answer(scope, run_id=run_id, dek=dek)
+
+
