@@ -1,4 +1,4 @@
-﻿"""Additional coverage tests for services, API routers, SSRF/hashing, viz spec guards, and lifespan."""
+"""Additional coverage tests for services, API routers, SSRF/hashing, viz spec guards, and lifespan."""
 
 from __future__ import annotations
 
@@ -393,3 +393,259 @@ async def _seed_service_world(container: AppContainer) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
+async def test_services_conversations_families_ingestions_runs_and_workers(tmp_path: pathlib.Path) -> None:
+    reset_settings_cache()
+    db_path = tmp_path / "svc.db"
+    settings = Settings(env=Env.TEST, database_url=f"sqlite+aiosqlite:///{db_path}", json_logs=False)
+    container = build_container(settings)
+    try:
+        await container.db.create_schema()
+        w = await _seed_service_world(container)
+        fam_syn = w["fam_syn"]
+        clin: Principal = w["clin"]
+        res_p: Principal = w["res"]
+        stu_p: Principal = w["stu"]
+        pat_unrel: Principal = w["pat_unrel"]
+        pat_rel: Principal = w["pat_rel"]
+        adm: Principal = w["adm"]
+
+        # Family service paths & role restrictions
+        assert len(await family_service.list_accessible_families(container, adm)) == 2
+        res_fams = await family_service.list_accessible_families(container, res_p)
+        assert res_fams[0]["label"] == "Cohort Family"
+        stu_fams = await family_service.list_accessible_families(container, stu_p)
+        assert len(stu_fams) == 1 and stu_fams[0]["id"] == fam_syn
+
+        assert (await family_service.get_family_summary(container, res_p, fam_syn))["completeness"][
+            "individual_count"
+        ] == "<5"
+        with pytest.raises(ScopeError):
+            await family_service.get_family_summary(container, clin, "fam_missing")
+
+        with pytest.raises(PolicyError, match="not released"):
+            await family_service.get_role_filtered_ledger(container, pat_unrel, fam_syn)
+        async with container.db.session() as sess:
+            from sqlalchemy import update
+
+            await sess.execute(
+                update(FamilyAccessRow).where(FamilyAccessRow.user_id == pat_rel.user_id).values(released_view=True)
+            )
+            await sess.commit()
+        pat_led = await family_service.get_role_filtered_ledger(container, pat_rel, fam_syn)
+        assert pat_led["released_view"] is True
+        with pytest.raises(PolicyError):
+            await family_service.explain_graph_path(container, res_p, fam_syn, src="I1", dst="II1")
+        with pytest.raises(PolicyError):
+            await family_service.get_family_subgraph(container, pat_rel, fam_syn)
+        path = await family_service.explain_graph_path(container, clin, fam_syn, src="ind:I1", dst="ind:II1")
+        assert isinstance(path, list)
+        assert await family_service.get_family_insights(container, res_p, fam_syn) == []
+        # Dynamic insight fallback before jobs run
+        assert isinstance(await family_service.get_family_insights(container, clin, fam_syn), list)
+
+        # Conversation service & error branches
+        with pytest.raises(ScopeError):
+            await conversation_service.create_conversation(container, clin, family_id="fam_nope")
+        with pytest.raises(ScopeError):
+            await conversation_service.list_conversations(container, clin, family_id="fam_nope")
+        with pytest.raises(ScopeError):
+            await conversation_service.get_conversation(container, clin, "cnv_nope")
+        with pytest.raises(ScopeError):
+            await conversation_service.delete_conversation(container, clin, "cnv_nope")
+        with pytest.raises(ScopeError):
+            await conversation_service.list_messages(container, clin, "cnv_nope")
+        with pytest.raises(ScopeError):
+            await conversation_service.search_conversation_metadata(container, clin, "fam_nope", entity_query="II-1")
+
+        conv = await conversation_service.create_conversation(container, clin, family_id=fam_syn, title="  ")
+        cid = conv["id"]
+        assert len(await conversation_service.list_conversations(container, clin, family_id=fam_syn)) == 1
+        assert (await conversation_service.get_conversation(container, clin, cid))["id"] == cid
+
+        # Ingestion service replay, decrypt fallback, reject, and error branches
+        with pytest.raises(PolicyError):
+            await ingestion_service.upload_and_stage_ingestion(
+                container, res_p, fam_syn, raw_bytes=b"{}", fmt=IngestionFormat.GENINHERIT_JSON
+            )
+        with pytest.raises(ScopeError):
+            await ingestion_service.get_ingestion_status(container, clin, "ing_nope")
+        with pytest.raises(ScopeError):
+            await ingestion_service.commit_ingestion(container, clin, "ing_nope", expected_parent_version=1)
+        with pytest.raises(ScopeError):
+            await ingestion_service.reject_ingestion(container, clin, "ing_nope")
+        with pytest.raises(PolicyError):
+            await ingestion_service.commit_ingestion(container, res_p, "ing_nope", expected_parent_version=1)
+        with pytest.raises(PolicyError):
+            await ingestion_service.reject_ingestion(container, res_p, "ing_nope")
+
+        ped_bytes = b"F1 I-1 0 0 1 2\nF1 I-2 0 0 2 1\nF1 II-1 I-1 I-2 1 2\n"
+        st1 = await ingestion_service.upload_and_stage_ingestion(
+            container, clin, fam_syn, raw_bytes=ped_bytes, fmt=IngestionFormat.PED
+        )
+        assert st1["idempotent_replay"] is False
+        st1_rep = await ingestion_service.upload_and_stage_ingestion(
+            container, clin, fam_syn, raw_bytes=ped_bytes, fmt=IngestionFormat.PED
+        )
+        assert st1_rep["idempotent_replay"] is True
+        rej = await ingestion_service.reject_ingestion(container, clin, st1["ingestion_id"])
+        assert rej["status"] == "rejected"
+        with pytest.raises(ValidationError, match="cannot be committed"):
+            await ingestion_service.commit_ingestion(container, clin, st1["ingestion_id"], expected_parent_version=1)
+
+        # Unreleased patient view run + cancel + claim provenance + unsupported run options
+        with pytest.raises(ValidationError, match="Unsupported"):
+            await run_service.create_and_start_run(
+                container, clin, cid, question="Q?", idempotency_key="bad-opt", options={"bad": 1}
+            )
+        conv_pat = await conversation_service.create_conversation(container, pat_rel, family_id=fam_syn, title="Pat")
+        # Inject family without access release on service call (clin/pat_unrel)
+        async with container.db.session() as sess:
+            from sqlalchemy import update
+
+            await sess.execute(
+                update(FamilyAccessRow).where(FamilyAccessRow.user_id == pat_unrel.user_id).values(released_view=False)
+            )
+            await sess.commit()
+        r_unrel = await run_service.create_and_start_run(
+            container, pat_unrel, conv_pat["id"], question="Show my report", idempotency_key="pat-unrel"
+        )
+        task_u = container.active_run_tasks.get(r_unrel["run_id"])
+        if task_u:
+            await task_u
+        ans_u = await run_service.get_run_answer(container, pat_unrel, r_unrel["run_id"])
+        assert "not released" in ans_u["narrative"].lower()
+
+        # Run to generate claims, verify get_claim_provenance + cancel queued/clarify + bad export
+        r_ok = await run_service.create_and_start_run(
+            container, clin, cid, question="How did II-1 inherit BRCA1?", idempotency_key="svc-ok"
+        )
+        task_ok = container.active_run_tasks.get(r_ok["run_id"])
+        if task_ok:
+            await task_ok
+        ans_ok = await run_service.get_run_answer(container, clin, r_ok["run_id"])
+        if ans_ok.get("claims"):
+            prov_out = await run_service.get_claim_provenance(container, clin, ans_ok["claims"][0]["claim_id"])
+            assert prov_out["run_id"] == r_ok["run_id"]
+        assert (
+            len(await conversation_service.search_conversation_metadata(container, clin, fam_syn, entity_query="II-1"))
+            >= 1
+        )
+
+        with pytest.raises(ValidationError):
+            await run_service.export_run(container, clin, r_ok["run_id"], fmt="xml")
+        with pytest.raises(ScopeError):
+            await run_service.get_claim_provenance(container, clin, "clm_missing")
+        with pytest.raises(ConflictError):
+            await run_service.clarify_run(container, clin, r_ok["run_id"], choice="T01")
+        with pytest.raises(ScopeError):
+            await run_service.get_run_status(container, clin, "run_missing")
+
+        r_cl = await run_service.create_and_start_run(container, clin, cid, question="hmm", idempotency_key="svc-cl")
+        task_cl = container.active_run_tasks.get(r_cl["run_id"])
+        if task_cl:
+            await task_cl
+        canc = await run_service.cancel_run(container, clin, r_cl["run_id"])
+        assert canc["status"] == "cancelled"
+
+        # Job worker: audit_verify + broken job failure + mark_active_runs_aborted
+        async with container.db.session() as sess:
+            jr = JobRepository(sess, container.clock, container.ids)
+            await jr.enqueue(kind="audit_verify", payload={}, dedupe_key="av-1")
+            sess.add(
+                JobRow(
+                    id="job_bad_json",
+                    kind="audit_verify",
+                    payload_json="{invalid-json",
+                    status="pending",
+                    attempts=0,
+                    max_attempts=2,
+                    dedupe_key="bad-1",
+                    run_after=container.clock.now(),
+                    created_at=container.clock.now(),
+                )
+            )
+            sess.add(
+                RunRow(
+                    id="run_stale_1",
+                    conversation_id=cid,
+                    family_id=fam_syn,
+                    principal_id=clin.user_id,
+                    role="CLINICIAN",
+                    intent="T01",
+                    status="running",
+                    ledger_version=1,
+                    idempotency_key="stale-1",
+                    created_at=container.clock.now(),
+                )
+            )
+            await sess.commit()
+
+        assert (await process_next_job(container))["status"] == "done"  # type: ignore[index]  # returns dict here
+        bad_res = await process_next_job(container)
+        assert bad_res is not None and bad_res["status"] in ("pending", "dead")
+        assert await mark_active_runs_aborted(container) >= 1
+
+        # HTTP router coverage: multipart ingestion, SSE events, health degraded, 413 body limit, disabled login
+        app = create_app(settings, container=container)
+        async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://svctest") as client:
+            tok = (
+                await client.post(
+                    "/v1/auth/token", json={"email": "svc_clin@t.local", "password": "ServiceTestPass123!"}
+                )
+            ).json()["access_token"]
+            hdr = {"Authorization": f"Bearer {tok}"}
+
+            # Disabled user login denied (401)
+            dis_r = await client.post(
+                "/v1/auth/token", json={"email": "svc_dis@t.local", "password": "ServiceTestPass123!"}
+            )
+            assert dis_r.status_code == 401
+
+            # Multipart ingestion upload + /reject + /events SSE
+            mp = await client.post(
+                f"/v1/families/{fam_syn}/ingestions",
+                headers=hdr,
+                files={"file": ("ped.ped", b"F2 I-1 0 0 1 2\nF2 II-1 I-1 0 1 2\n", "text/plain")},
+                data={"format": "PED", "csv_table_type": "individuals"},
+            )
+            assert mp.status_code == 202
+            mp_id = mp.json()["ingestion_id"]
+            async with client.stream("GET", f"/v1/ingestions/{mp_id}/events", headers=hdr) as ing_sse:
+                assert "ingestion.status" in (await ing_sse.aread()).decode("utf-8")
+            rej_r = await client.post(f"/v1/ingestions/{mp_id}/reject", headers=hdr)
+            assert rej_r.status_code == 200 and rej_r.json()["status"] == "rejected"
+
+            # Payload too large via Content-Length -> 413 E_RESOURCE
+            big_r = await client.post(
+                "/v1/conversations",
+                headers={**hdr, "Content-Length": str(container.settings.max_json_body_bytes + 100)},
+                content=b"{}",
+            )
+            assert big_r.status_code == 413 and big_r.json()["code"] == "E_RESOURCE"
+
+            # Unhealthy model in /v1/health/ready -> model_status == degraded
+            orig_model = container.model
+
+            async def _unhealthy_health() -> ModelHealth:
+                return ModelHealth(healthy=False, rung="84M", loaded_adapters=0)
+
+            container.model = SimpleNamespace(health=_unhealthy_health)  # type: ignore[assignment]  # mock fault injection
+            try:
+                rdy = await client.get("/v1/health/ready")
+                assert rdy.status_code == 200 and rdy.json()["model_status"] == "degraded"
+            finally:
+                container.model = orig_model
+
+        # Lifespan test (startup schema + graceful shutdown via ASGI lifespan)
+        app2 = create_app(
+            Settings(
+                env=Env.TEST,
+                database_url=f"sqlite+aiosqlite:///{tmp_path / 'life.db'}",
+                cors_allowed_origins=("https://ui.geninherit.local",),
+                json_logs=False,
+            )
+        )
+        async with app2.router.lifespan_context(app2):
+            assert app2.state.container.accepting_runs is True
+    finally:
+        await container.shutdown()
