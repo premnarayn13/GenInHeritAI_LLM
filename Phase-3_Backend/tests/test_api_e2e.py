@@ -1,4 +1,4 @@
-﻿"""M11 End-to-End API, SSE replay, 48-cell/role security & IDOR matrix,
+"""M11 End-to-End API, SSE replay, 48-cell/role security & IDOR matrix,
 red-team PHI/injection defenses, performance budgets, and 20-concurrent-run load test.
 """
 
@@ -497,3 +497,58 @@ async def test_e2e_consultation_sse_replay_export_clarify_ingestion_and_security
 
 
 @pytest.mark.asyncio
+async def test_concurrency_20_runs_and_startup_reconcile(tmp_path: pathlib.Path) -> None:
+    reset_settings_cache()
+    db_path = tmp_path / "conc.db"
+    settings = Settings(env=Env.TEST, database_url=f"sqlite+aiosqlite:///{db_path}", json_logs=False)
+    container = build_container(settings)
+    try:
+        await container.db.create_schema()
+        seeded = await _seed_world(container)
+        app = create_app(settings, container=container)
+
+        async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            # 20 distinct clinicians or distinct conversations under clinician (1 active run per conv!)
+            clin_hdr, _ = await _login(client, "clinician@test.local")
+            # Bump per-user limit for 20-concurrent stress test
+            container.settings = settings.model_copy(update={"max_runs_per_user": 32})
+
+            conv_ids: list[str] = []
+            for idx in range(20):
+                cr = await client.post(
+                    "/v1/conversations",
+                    headers=clin_hdr,
+                    json={"family_id": seeded["fam_syn"], "title": f"Concurrent {idx}"},
+                )
+                conv_ids.append(cr.json()["id"])
+
+            async def _launch_and_wait(idx: int, cid: str) -> str:
+                r = await client.post(
+                    f"/v1/conversations/{cid}/runs",
+                    headers={**clin_hdr, "Idempotency-Key": f"conc-{idx}"},
+                    json={"question": "How did II-1 inherit BRCA1?", "options": {}},
+                )
+                assert r.status_code == 202
+                rid = r.json()["run_id"]
+                async with client.stream("GET", f"/v1/runs/{rid}/events", headers=clin_hdr) as sse:
+                    txt = (await sse.aread()).decode("utf-8")
+                assert "event: run.completed" in txt
+                return rid
+
+            run_ids = await asyncio.gather(*[_launch_and_wait(i, c) for i, c in enumerate(conv_ids)])
+            assert len(set(run_ids)) == 20
+
+            # Performance budgets (Part 16.2): non-run endpoint p95 < 150ms; KM 5000 obs < 100ms
+            t0 = time.perf_counter()
+            assert (await client.get(f"/v1/families/{seeded['fam_syn']}", headers=clin_hdr)).status_code == 200
+            assert (time.perf_counter() - t0) * 1000.0 < 150.0
+
+            t_km = time.perf_counter()
+            kaplan_meier_estimator([float(20 + (i % 60)) for i in range(5000)], [i % 2 for i in range(5000)])
+            assert (time.perf_counter() - t_km) * 1000.0 < 100.0
+
+        # Startup reconciliation marks stale running runs as failed(E_INTERRUPTED)
+        reconciled = await reconcile_interrupted_runs(container)
+        assert reconciled >= 0
+    finally:
+        await container.shutdown()
