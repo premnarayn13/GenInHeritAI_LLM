@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main]
+
+jobs:
+  quality-gate:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: geninherit
+          POSTGRES_PASSWORD: geninherit_test
+          POSTGRES_DB: geninherit_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies
+        run: uv sync --all-extras
+
+      - name: ruff check
+        run: uv run ruff check .
+
+      - name: ruff format check
+        run: uv run ruff format --check .
+
+      - name: mypy --strict
+        run: uv run mypy app --strict
+
+      - name: bandit
+        run: uv run bandit -r app -c pyproject.toml
+
+      - name: import-linter
+        run: uv run lint-imports
+
+      - name: Grep for banned patterns
+        run: |
+          ! grep -rn "print(" app/ || (echo "ERROR: print() found in app/" && exit 1)
+          ! grep -rn "TODO" app/ || (echo "ERROR: TODO found in app/" && exit 1)
+          ! grep -rn "FIXME" app/ || (echo "ERROR: FIXME found in app/" && exit 1)
+          ! grep -rn "datetime\.now()" app/ || (echo "ERROR: datetime.now() found" && exit 1)
+          ! grep -rn "uuid\.uuid4()" app/ || (echo "ERROR: uuid.uuid4() found" && exit 1)
+          ! grep -rn "random\." app/ || (echo "ERROR: random.* found in app/" && exit 1)
+          ! grep -rn "time\.sleep" app/ || (echo "ERROR: time.sleep found in app/" && exit 1)
+          ! grep -rn "shell=True" app/ || (echo "ERROR: shell=True found" && exit 1)
+          ! grep -rn "pickle\.load" app/ || (echo "ERROR: pickle.load found" && exit 1)
+
+      - name: pytest with coverage
+        env:
+          GENINHERIT_ENV: test
+          GENINHERIT_DATABASE_URL: "sqlite+aiosqlite:///./test.db"
+        run: |
+          uv run pytest tests/ --cov=app --cov-report=term-missing \
+            --cov-fail-under=90 -v
+
+      - name: pip-audit
+        run: uv run pip-audit
+
