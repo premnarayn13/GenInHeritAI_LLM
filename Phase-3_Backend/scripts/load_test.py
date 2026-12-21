@@ -1,4 +1,4 @@
-﻿"""Concurrent SSE + REST load harness for GenInherit backend (Part 16.2 & M11)."""
+"""Concurrent SSE + REST load harness for GenInherit backend (Part 16.2 & M11)."""
 
 from __future__ import annotations
 
@@ -163,3 +163,12 @@ async def run_load_benchmark(*, concurrency: int = 20) -> int:
             await container.shutdown()
 
 
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Concurrent SSE load test for GenInherit backend")
+    parser.add_argument("--concurrency", type=int, default=20, help="Number of concurrent runs")
+    args = parser.parse_args(argv)
+    return asyncio.run(run_load_benchmark(concurrency=int(args.concurrency)))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
