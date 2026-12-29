@@ -164,6 +164,7 @@ def build_container(
         else (
             HttpModelClient(
                 base_url=settings.model_url,
+                api_key=settings.model_api_key.get_secret_value(),
                 connect_timeout_s=settings.model_connect_timeout_s,
                 read_timeout_s=settings.model_read_timeout_s,
                 clock=clk,
