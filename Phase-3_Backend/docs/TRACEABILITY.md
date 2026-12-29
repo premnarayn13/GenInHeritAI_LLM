@@ -63,8 +63,9 @@ Tested in [tests/test_intelligence.py](../tests/test_intelligence.py) (`test_all
 1. **Pure-stdlib multipart parser (`app/api/routers/ingestions.py`, ADR-005)**: Uses `email.parser.BytesParser` rather than adding unpinned `python-multipart`.
 2. **PostgreSQL live service container**: Alembic migrations (`up`/`down`/`up`), dialect checks (`SET LOCAL app.family_ids` RLS hook), and asyncpg pool settings are implemented and verified on SQLite (`tests/test_store.py`), while live PostgreSQL execution awaits CI with a PostgreSQL 16 service container.
 3. **OpenTelemetry SDK traces**: Optional `OTEL_ENABLED` config flag is exposed; active trace span exporters are left unmounted to avoid unapproved runtime overhead when disabled.
-4. **Tier 2 & External Narrator HTTP paths**: Verified against contract-faithful `MockModelClient`/`MockNarratorClient` and `respx` HTTP mocks (`tests/test_clients.py`); live GPU/vLLM inference endpoints are external services.
+4. **Tier 2 Model & External Narrator HTTP paths**: Tier 2 is now **verified live** against the trained `geninherit_150m_infer.pt` (`152M`, 24-layer) PyTorch checkpoint served by `Phase-2_Model_Training/serve_model.py` (`scripts/combined_e2e_test.py` passed all checks in `2,466.72 ms` E2E on CPU; see [../../PERFORMANCE_REPORT.md](../../PERFORMANCE_REPORT.md)). External narrator remains verified against `MockNarratorClient` and `respx` mocks (`tests/test_clients.py`).
 5. **SQLite concurrency wall time**: Local file-backed SQLite serializes writes under WAL (`16.49s` wall time for 20 parallel full runs); production targets PostgreSQL 16 with `asyncpg`.
+6. **Latest full verification (2026-12-29)**: `pytest tests -q` (**759 passed, 0 failed**), `ruff check` (**All checks passed**), `tools/check_registry.py` (**105 functions OK**), `tools/check_openapi.py` (**55,667 bytes matched**), `benchmark_model.py` (**0 NaN/Inf, forbidden mask effective, auth/cache/repair OK**), and live combined backend + `152M` HTTP E2E (**PASS**).
 
 ## 6. Quickstart Commands
 
