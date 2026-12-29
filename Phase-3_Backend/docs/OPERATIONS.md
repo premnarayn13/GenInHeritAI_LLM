@@ -51,5 +51,10 @@ Defined in [app/core/metrics.py](../app/core/metrics.py):
 
 - **Run Alembic migrations**: `uv run alembic upgrade head`
 - **Start locally with mocks**: `uv run uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000`
+- **Start Tier 2 152M Model Server (Terminal 1)**: `..\Phase-2_Model_Training\scripts\start_model_server.ps1` (uses system Python with PyTorch; listens on `http://127.0.0.1:9000`)
+- **Start Backend wired to live 152M Model (Terminal 2)**: `.\scripts\start_backend.ps1` (sets `MODEL_MODE=http`, `MODEL_URL=http://127.0.0.1:9000`, and `NO_PROXY=127.0.0.1,localhost`)
+- **Run combined live E2E test**: `.\.venv\Scripts\python.exe scripts/combined_e2e_test.py --model-url http://127.0.0.1:9000`
 - **Verify hash-chained audit log**: `GET /v1/admin/audit/verify` (Admin JWT)
 - **Run 20-concurrent load benchmark**: `uv run python scripts/load_test.py --concurrency 20`
+
+> **Proxy note:** If your shell sets `HTTP_PROXY` / `HTTPS_PROXY`, keep `NO_PROXY=127.0.0.1,localhost` so `httpx` does not route local Tier 2 calls through a proxy. See [../../PERFORMANCE_REPORT.md](../../PERFORMANCE_REPORT.md) for measured `152M` CPU latencies (`~311 ms` forward pass, `~2.47 s` full E2E run).
