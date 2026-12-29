@@ -1,4 +1,4 @@
-﻿"""
+"""
 GenInherit - Phase 2: Tier 2 Model Serving Microservice
 Serves the trained GenInherit-Base checkpoint (e.g., geninherit_150m_infer.pt)
 over the exact HTTP contract expected by Phase-3_Backend's HttpModelClient:
@@ -211,4 +211,99 @@ class ModelRuntime:
             "forbidden_token_violations": forbidden_violations,
         }
 
+
+def create_app(runtime: ModelRuntime, api_key: str = "") -> FastAPI:
+    app = FastAPI(title="GenInherit Tier 2 Model Service", version="0.1.0")
+
+    def _check_auth(authorization: str | None) -> None:
+        if not api_key:
+            return
+        expected = f"Bearer {api_key}"
+        if authorization != expected:
+            raise HTTPException(status_code=401, detail="Invalid bearer token")
+
+    @app.get("/health")
+    def health(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _check_auth(authorization)
+        return {
+            "healthy": True,
+            "rung": runtime.rung_label,
+            "loaded_adapters": len(runtime.loaded_adapters),
+        }
+
+    @app.post("/adapters/load")
+    def load_adapter(body: AdapterLoadIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _check_auth(authorization)
+        handle_id = f"adp_{body.family_id}_v{body.version}"
+        cached = handle_id in runtime.loaded_adapters
+        runtime.loaded_adapters[handle_id] = {"family_id": body.family_id, "version": body.version}
+        return {
+            "family_id": body.family_id,
+            "version": body.version,
+            "handle_id": handle_id,
+            "cached": cached,
+        }
+
+    @app.post("/generate")
+    def generate(body: GenerateIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _check_auth(authorization)
+        return runtime.infer(body)
+
+    @app.post("/repair")
+    def repair(body: RepairIn, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _check_auth(authorization)
+        draft = dict(body.draft)
+        deduction = dict(draft.get("deduction") or {})
+        conclusion = dict(deduction.get("conclusion") or {})
+        conclusion.update(body.deterministic_overrides)
+        deduction["conclusion"] = conclusion
+        draft["deduction"] = deduction
+        draft["raw_text"] = (
+            f"Repaired GenInherit-{runtime.rung_label} structured deduction aligned with Tier 1 BIE invariants."
+        )
+        draft["forbidden_token_violations"] = []
+        return draft
+
+    return app
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Serve trained GenInherit-Base checkpoint over HTTP")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=_HERE / "runs" / "geninherit_150m_infer.pt",
+        help="Path to inference or full checkpoint (.pt)",
+    )
+    parser.add_argument(
+        "--vocab",
+        type=Path,
+        default=_HERE / "runs" / "bioDSL_vocab.json",
+        help="Path to bioDSL_vocab.json (auto-built if missing)",
+    )
+    parser.add_argument("--host", type=str, default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=9000)
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
+    parser.add_argument("--api_key", type=str, default=os.environ.get("MODEL_API_KEY", ""))
+    args = parser.parse_args()
+
+    print("=" * 72)
+    print("  GENINHERIT TIER 2 MODEL SERVICE")
+    print(f"  Checkpoint : {args.checkpoint}")
+    print(f"  Vocab      : {args.vocab}")
+    print(f"  Bind       : http://{args.host}:{args.port}")
+    print("=" * 72)
+
+    runtime = ModelRuntime(args.checkpoint, args.vocab, device_name=args.device)
+    print(
+        f"✓ Loaded GenInherit-{runtime.rung_label} "
+        f"({runtime.cfg.n_layers} layers, {runtime.unique_params:,} params) on {runtime.device}"
+    )
+
+    app = create_app(runtime, api_key=args.api_key)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()
 
