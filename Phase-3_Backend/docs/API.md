@@ -74,3 +74,14 @@ All errors serialize as `application/problem+json` without stack traces or ledge
 | `E_CONFLICT` | 409 | `E_BUDGET` | 504 |
 | `E_SLOT` / `E_DATA` | 200 | `E_INTERRUPTED` | 503 |
 | `E_INTERNAL` | 500 | | |
+
+## 4. Downstream Tier 2 Model HTTP Contract (`serve_model.py`)
+
+When `MODEL_MODE=http`, `HttpModelClient` (`app/clients/mock_model.py`) calls the Phase-2 FastAPI service (`Phase-2_Model_Training/serve_model.py`) with optional `Authorization: Bearer <MODEL_API_KEY>`:
+
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /health` | Returns `{"healthy": true, "rung": "152M", "loaded_adapters": N}` |
+| `POST /adapters/load` | Loads/caches family adapter handle (`family_id`, `version`, `handle_id`, `cached`) |
+| `POST /generate` | Runs real `GenInheritBase` forward pass with forbidden-token masking; returns `Draft` (`deduction.posteriors` as JSON array) |
+| `POST /repair` | Applies Tier 1 BIE `deterministic_overrides` to `draft.deduction.conclusion` |
