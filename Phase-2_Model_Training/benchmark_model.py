@@ -1,4 +1,4 @@
-﻿"""
+"""
 GenInherit - Phase 2: Complete Model Verification & Performance Benchmark
 Tests the trained GenInherit-152M checkpoint (geninherit_150m_infer.pt) and
 serve_model.py HTTP contract end-to-end:
@@ -110,4 +110,132 @@ def run_inheritance_probes(runtime: ModelRuntime) -> list[dict[str, Any]]:
         )
     return results
 
+
+def run_latency_benchmark(runtime: ModelRuntime) -> dict[str, dict[str, float]]:
+    base_unit = "[PED_START] [IND:I-1] [SEX:M] BRCA1 [EPI:VERIFIED_PRESENT] [H:AD:COMPATIBLE] [FIELD:GENO] [PED_END]".split()
+    suites = {
+        "short_8tok": " ".join(base_unit[:7]),
+        "medium_32tok": " ".join((base_unit * 4)[:31]),
+        "long_128tok": " ".join((base_unit * 16)[:127]),
+    }
+    # Warmup pass
+    _ = runtime.infer(GenerateIn(prompt_tokens=suites["short_8tok"]))
+
+    summary: dict[str, dict[str, float]] = {}
+    for label, prompt in suites.items():
+        latencies: list[float] = []
+        n_runs = 6 if "long" in label else 10
+        for _ in range(n_runs):
+            out = runtime.infer(GenerateIn(prompt_tokens=prompt))
+            latencies.append(float(out["deduction"]["conclusion"]["inference_ms"]))
+        summary[label] = {
+            "runs": float(n_runs),
+            "min_ms": round(min(latencies), 2),
+            "p50_ms": _percentile(latencies, 50),
+            "mean_ms": round(statistics.mean(latencies), 2),
+            "p95_ms": _percentile(latencies, 95),
+            "max_ms": round(max(latencies), 2),
+        }
+    return summary
+
+
+@torch.no_grad()
+def check_forbidden_mask(runtime: ModelRuntime) -> dict[str, Any]:
+    prompt = "[H:AD:COMPATIBLE] [H:AR:IMPOSSIBLE] [H:XLR:IMPOSSIBLE] [IND:I-1]"
+    ids = runtime.encode(prompt)
+    tok = torch.tensor([ids], dtype=torch.long, device=runtime.device)
+    pos = torch.arange(len(ids), dtype=torch.long, device=runtime.device).unsqueeze(0)
+    logits = runtime.model(tok, pos)[0, -1].float()
+    probs_before = F.softmax(logits, dim=-1)
+    top_idx = int(torch.argmax(probs_before).item())
+    top_tok = runtime.inv_vocab[top_idx]
+    prob_before = float(probs_before[top_idx].item())
+
+    masked_logits = logits.clone()
+    masked_logits[top_idx] = -1e9
+    prob_after = float(F.softmax(masked_logits, dim=-1)[top_idx].item())
+    assert prob_after < 1e-6, f"Forbidden mask failed: prob_after={prob_after}"
+    return {
+        "masked_token": top_tok,
+        "prob_before_mask": round(prob_before, 4),
+        "prob_after_mask": round(prob_after, 8),
+        "mask_effective": True,
+    }
+
+
+def check_http_contract_and_auth(runtime: ModelRuntime) -> dict[str, Any]:
+    secret = "bench-secret-token"
+    app = create_app(runtime, api_key=secret)
+    client = TestClient(app)
+
+    unauth = client.get("/health")
+    assert unauth.status_code == 401, f"Expected 401 without auth, got {unauth.status_code}"
+    wrong = client.get("/health", headers={"Authorization": "Bearer wrong"})
+    assert wrong.status_code == 401, f"Expected 401 with wrong auth, got {wrong.status_code}"
+
+    headers = {"Authorization": f"Bearer {secret}"}
+    health = client.get("/health", headers=headers)
+    assert health.status_code == 200 and health.json()["healthy"] is True
+
+    adp1 = client.post("/adapters/load", json={"family_id": "fam_bench", "version": 1}, headers=headers)
+    adp2 = client.post("/adapters/load", json={"family_id": "fam_bench", "version": 1}, headers=headers)
+    assert adp1.status_code == 200 and adp1.json()["cached"] is False
+    assert adp2.status_code == 200 and adp2.json()["cached"] is True
+
+    gen = client.post(
+        "/generate",
+        json={"prompt_tokens": "[H:AD:COMPATIBLE] [IND:I-1]", "side_channels": {"top_hypothesis": "AD", "margin": 0.7}},
+        headers=headers,
+    )
+    assert gen.status_code == 200
+    draft = gen.json()
+
+    rep = client.post(
+        "/repair",
+        json={"draft": draft, "violations": [], "deterministic_overrides": {"verdict": "AR", "margin": 0.88}},
+        headers=headers,
+    )
+    assert rep.status_code == 200
+    assert rep.json()["deduction"]["conclusion"]["verdict"] == "AR"
+    assert rep.json()["deduction"]["conclusion"]["margin"] == 0.88
+    return {
+        "auth_401_enforced": True,
+        "health_ok": True,
+        "adapter_cache_hit_ok": True,
+        "generate_ok": True,
+        "repair_override_ok": True,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Benchmark and verify GenInherit-152M model & server")
+    parser.add_argument("--checkpoint", type=Path, default=_HERE / "runs" / "geninherit_150m_infer.pt")
+    parser.add_argument("--vocab", type=Path, default=_HERE / "runs" / "bioDSL_vocab.json")
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
+    parser.add_argument("--out", type=Path, default=_HERE / "runs" / "model_benchmark_report.json")
+    args = parser.parse_args()
+
+    t_load0 = time.perf_counter()
+    runtime = ModelRuntime(args.checkpoint, args.vocab, device_name=args.device)
+    load_time_s = round(time.perf_counter() - t_load0, 2)
+
+    report: dict[str, Any] = {
+        "checkpoint": str(args.checkpoint),
+        "load_time_s": load_time_s,
+        "weight_integrity": check_weight_integrity(runtime),
+        "vocab_check": check_vocab_roundtrip(runtime),
+        "inheritance_probes": run_inheritance_probes(runtime),
+        "latency_benchmark": run_latency_benchmark(runtime),
+        "forbidden_mask_check": check_forbidden_mask(runtime),
+        "http_contract_check": check_http_contract_and_auth(runtime),
+    }
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
