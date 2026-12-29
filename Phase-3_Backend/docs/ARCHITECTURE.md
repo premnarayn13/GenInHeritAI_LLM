@@ -20,7 +20,7 @@ app.functions      105 registered functions (F001-F105 across 11 domain modules;
   +---> app.viz           Chart selector, 4-sweep NSGC pedigree layout, Plotly/Mermaid specs, k>=5 pooling
   +---> app.ingestion     6 format parsers, R1-R9 biological validators, 8-stage ingestion pipeline
   +---> app.fhir          FHIR R4 Bundle / FamilyMemberHistory / Observation / DiagnosticReport + CSV/JSON exports
-  +---> app.clients       Protocols + mocks/adapters (BIE, Model HTTP client, Narrator HTTP client, Knowledge loader)
+  +---> app.clients       Protocols + mocks/adapters (BIE, Model HTTP client -> live 152M serve_model.py, Narrator HTTP client, Knowledge loader)
   |
   v
 app.store          SQLAlchemy 2.x async ORM models, Alembic migrations, scope-enforcing repositories
