@@ -1,4 +1,4 @@
-﻿"""Combined End-to-End Test: Phase-3 Backend + Live Tier 2 152M Model Server over HTTP.
+"""Combined End-to-End Test: Phase-3 Backend + Live Tier 2 152M Model Server over HTTP.
 
 Tests the full stack against a running serve_model.py instance:
   - MODEL_MODE=http, MODEL_URL=<--model-url>
@@ -142,3 +142,145 @@ async def _seed_family_and_user(container: Any) -> dict[str, Any]:
     return {"user_id": user.id, "family_id": fam.id, "email": "clinician.live@geninherit.local"}
 
 
+async def run_combined_test(*, model_url: str, api_key: str) -> dict[str, Any]:
+    reset_settings_cache()
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = pathlib.Path(tmp) / "combined_e2e.db"
+        settings = Settings(
+            env=Env.TEST,
+            database_url=f"sqlite+aiosqlite:///{db_path.as_posix()}",
+            bie_mode="mock",
+            model_mode="http",
+            model_url=model_url,
+            model_api_key=api_key,
+            narrator_enabled=False,
+            json_logs=False,
+            run_budget_seconds=60,
+        )
+        container = build_container(settings)
+        try:
+            await container.db.create_schema()
+            seeded = await _seed_family_and_user(container)
+
+            # 1. Direct HttpModelClient checks against live 152M server
+            t_h0 = time.perf_counter()
+            health = await container.model.health()
+            health_ms = round((time.perf_counter() - t_h0) * 1000.0, 2)
+            _require(health.healthy is True, "Model health check returned unhealthy")
+            _require(health.rung == "152M", f"Expected rung 152M, got {health.rung}")
+
+            adp1 = await container.model.load_adapter(seeded["family_id"], 1)
+            adp2 = await container.model.load_adapter(seeded["family_id"], 1)
+            _require(adp1.cached is False and adp2.cached is True, "Adapter cache miss/hit mismatch")
+
+            t_g0 = time.perf_counter()
+            direct_draft = await container.model.generate_structured(
+                GenerateRequest(
+                    prompt_tokens="[H:AD:COMPATIBLE] [H:AR:IMPOSSIBLE] [H:XLR:IMPOSSIBLE] [IND:I-1]",
+                    side_channels={"top_hypothesis": "AD", "margin": 0.62},
+                    forbidden_tokens=("[H:AR:COMPATIBLE]",),
+                )
+            )
+            direct_gen_ms = round((time.perf_counter() - t_g0) * 1000.0, 2)
+            _require(
+                not direct_draft.forbidden_token_violations,
+                f"Violations: {direct_draft.forbidden_token_violations}",
+            )
+
+            # 2. Full FastAPI consultation pipeline via real HttpModelClient
+            app = create_app(settings, container=container)
+            async with httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                _require((await client.get("/v1/health/live")).json()["status"] == "alive", "Liveness failed")
+                rdy = await client.get("/v1/health/ready")
+                _require(rdy.status_code == 200 and rdy.json()["status"] == "ready", f"Readiness failed: {rdy.text}")
+
+                tok_resp = await client.post(
+                    "/v1/auth/token",
+                    json={"email": seeded["email"], "password": "StrongTestPass123!"},
+                )
+                _require(tok_resp.status_code == 200, tok_resp.text)
+                headers = {"Authorization": f"Bearer {tok_resp.json()['access_token']}"}
+
+                conv_resp = await client.post(
+                    "/v1/conversations",
+                    headers=headers,
+                    json={"family_id": seeded["family_id"], "title": "Live 152M PKD1 Consult"},
+                )
+                _require(conv_resp.status_code == 201, conv_resp.text)
+                conv_id = conv_resp.json()["id"]
+
+                t_run0 = time.perf_counter()
+                run_resp = await client.post(
+                    f"/v1/conversations/{conv_id}/runs",
+                    headers={**headers, "Idempotency-Key": "combined-e2e-live-152m-001"},
+                    json={
+                        "question": "How did II-1 inherit PKD1 in this family?",
+                        "options": {"deep_mode": False, "want_export": False, "want_visual": True},
+                    },
+                )
+                _require(run_resp.status_code == 202, run_resp.text)
+                run_id = run_resp.json()["run_id"]
+
+                async with client.stream("GET", f"/v1/runs/{run_id}/events", headers=headers) as sse:
+                    _require(sse.status_code == 200, f"SSE stream failed: {sse.status_code}")
+                    sse_body = (await sse.aread()).decode("utf-8")
+                run_ms = round((time.perf_counter() - t_run0) * 1000.0, 2)
+                _require("event: run.completed" in sse_body, sse_body[:500])
+
+                ans = await client.get(f"/v1/runs/{run_id}/answer", headers=headers)
+                _require(ans.status_code == 200, ans.text)
+                ans_data = ans.json()
+
+                exports: dict[str, int] = {}
+                for fmt, mt in (("json", "application/json"), ("csv", "text/csv"), ("fhir", "application/fhir+json")):
+                    exp = await client.post(f"/v1/runs/{run_id}/exports", headers=headers, json={"format": fmt})
+                    _require(
+                        exp.status_code == 200 and mt in exp.headers["content-type"],
+                        f"{fmt}: {exp.status_code}",
+                    )
+                    exports[fmt] = len(exp.content)
+
+                return {
+                    "status": "PASS",
+                    "model_url": model_url,
+                    "model_health": {"healthy": health.healthy, "rung": health.rung, "latency_ms": health_ms},
+                    "adapter_cache_verified": True,
+                    "direct_generate": {
+                        "latency_ms": direct_gen_ms,
+                        "verdict_logits": list(direct_draft.verdict_logits),
+                        "raw_text": direct_draft.raw_text,
+                        "conclusion": dict(direct_draft.deduction.conclusion),
+                    },
+                    "run_id": run_id,
+                    "e2e_run_latency_ms": run_ms,
+                    "sse_bytes": len(sse_body.encode("utf-8")),
+                    "sse_has_plan_created": "event: plan.created" in sse_body,
+                    "sse_has_run_completed": "event: run.completed" in sse_body,
+                    "ledger_version": ans_data.get("ledger_version"),
+                    "claims_count": len(ans_data.get("claims", [])),
+                    "visuals_count": len(ans_data.get("visuals", [])),
+                    "disclaimer_present": "Decision support" in str(ans_data.get("disclaimer", "")),
+                    "exports_bytes": exports,
+                }
+        finally:
+            await container.shutdown()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run combined Phase-3 backend + live 152M model E2E test")
+    parser.add_argument("--model-url", type=str, default="http://127.0.0.1:9000")
+    parser.add_argument("--api-key", type=str, default="")
+    parser.add_argument("--out", type=pathlib.Path, default=None)
+    args = parser.parse_args()
+
+    result = asyncio.run(run_combined_test(model_url=args.model_url, api_key=args.api_key))
+    payload = json.dumps(result, indent=2)
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(payload, encoding="utf-8")
+    sys.stdout.write(payload + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
