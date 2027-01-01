@@ -141,6 +141,41 @@ class ModelRuntime:
         fld = torch.zeros_like(tok)
         num = torch.full((1, seq_len), float("nan"), dtype=torch.float32, device=self.device)
 
+        # Populate real multi-stream structural embeddings when provided by Tier 1 / Backend
+        raw_slots = req.side_channels.get("slots")
+        raw_gens = req.side_channels.get("gens")
+        raw_fields = req.side_channels.get("fields")
+        raw_nums = req.side_channels.get("nums")
+        side_channels_active = False
+
+        # Position 0 is [BOS]; aligned streams fill indices 1..seq_len-1
+        if isinstance(raw_slots, list) and raw_slots:
+            n_copy = min(len(raw_slots), seq_len - 1)
+            vals = [max(0, min(self.cfg.n_slots - 1, int(v))) for v in raw_slots[:n_copy]]
+            slot[0, 1 : 1 + n_copy] = torch.tensor(vals, dtype=torch.long, device=self.device)
+            side_channels_active = True
+
+        if isinstance(raw_gens, list) and raw_gens:
+            n_copy = min(len(raw_gens), seq_len - 1)
+            vals = [max(0, min(self.cfg.n_gens - 1, int(v))) for v in raw_gens[:n_copy]]
+            gen[0, 1 : 1 + n_copy] = torch.tensor(vals, dtype=torch.long, device=self.device)
+            side_channels_active = True
+
+        if isinstance(raw_fields, list) and raw_fields:
+            n_copy = min(len(raw_fields), seq_len - 1)
+            vals = [max(0, min(self.cfg.n_fields - 1, int(v))) for v in raw_fields[:n_copy]]
+            fld[0, 1 : 1 + n_copy] = torch.tensor(vals, dtype=torch.long, device=self.device)
+            side_channels_active = True
+
+        if isinstance(raw_nums, list) and raw_nums:
+            n_copy = min(len(raw_nums), seq_len - 1)
+            fvals = [
+                float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else float("nan")
+                for v in raw_nums[:n_copy]
+            ]
+            num[0, 1 : 1 + n_copy] = torch.tensor(fvals, dtype=torch.float32, device=self.device)
+            side_channels_active = True
+
         logits = self.model(tok, pos, slots=slot, gens=gen, fields=fld, num=num)
         next_logits = logits[0, -1].float()
 
@@ -203,6 +238,7 @@ class ModelRuntime:
                     "neural_confidence": round(neural_conf, 4),
                     "model_rung": self.rung_label,
                     "inference_ms": elapsed_ms,
+                    "side_channels_active": side_channels_active,
                 },
                 "recommended_tests": [],
             },
