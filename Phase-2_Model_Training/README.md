@@ -36,3 +36,4 @@ python benchmark_model.py --checkpoint runs/geninherit_150m_infer.pt
 - `POST /repair` — applies deterministic Tier 1 BIE overrides
 
 Checkpoints (`*.pt`) and `runs/` are gitignored.
+
