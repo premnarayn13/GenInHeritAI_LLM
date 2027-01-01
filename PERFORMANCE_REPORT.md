@@ -107,3 +107,24 @@ All three top predicted gene tokens (`PKD1`, `LMNA`, `BRCA2`) are Autosomal Domi
 2. **Rare-MOI class balancing:** Probes show strong `AD`/`AR`/`DENOVO` signal (`PKD1`, `HTT`, `BRCA2`, `LMNA`, `[H:DENOVO:COMPATIBLE]`, `[H:AR:COMPATIBLE]`). Rebalancing Phase-1 shards with more `XLR`/`XLD`/`MT` families will improve next-token hypothesis accuracy on non-AD modes before training `r07_248m`.
 3. **GPU / ONNX serving for production:** Moving `serve_model.py` to CUDA `fp16` (or `torch.compile` / ONNX Runtime) will reduce `/generate` from `~310–470 ms` (CPU) down to `~15–40 ms` (T4 GPU).
 4. **Phase-4 Frontend:** Wire the React/Next.js workbench to `POST /v1/conversations/{id}/runs` and `GET /v1/runs/{id}/events` with live Tier 2 `152M` serving enabled.
+
+---
+
+## 6. Follow-Up Live Verification — Real PSTS-v1 Side-Channels & `inprocess` BIE (2027-01-02)
+
+After wiring real PSTS-v1 tokens (`[PED_START]`, `[FAM_DEF]`, `[IND]`, `[SEX]`, `[PARENTS]`, `[EPI]`, `[PHI:BIN_xxxx]`, `[FIELD:HYPOTHESIS]`), aligned `slots`/`gens`/`fields`/`nums` structural side-channels, exact BioDSL logit masking, `InProcessBieClient.warmup()`, and removing `NO_PROXY` from `.env`/`.env.example`:
+
+| Metric | Previous (`bie=mock`, zeroed channels) | Current (`bie=inprocess`, real PSTS-v1) |
+| :--- | :-: | :-: |
+| `neural_top_token` (`AD` / `PKD1`) | `[H:AD:CONFIRMED]` | **`[H:AD:CONFIRMED]`** |
+| `neural_confidence` | `0.4776` | **`0.8574`** |
+| `side_channels_active` | absent / `false` | **`true`** |
+| Direct `/generate` latency | `363.29 ms` (`310.8 ms` model) | **`264.29 ms`** (`238.0 ms` model) |
+| Full E2E run latency | `2,466.72 ms` | **`1,569.93 ms`** |
+| Model health check latency | `269.88 ms` | **`105.98 ms`** |
+| Exports (`json` / `csv` / `fhir`) | `16,941 / 1,670 / 5,674` bytes | **`16,941 / 1,670 / 5,674`** bytes |
+
+- `ruff check` on modified backend/script files: **`All checks passed!`**
+- `test_clients.py` + `test_layers.py` (`8/8`) and `test_serve_model.py` (`3/3`) reached `100%` pass.
+
+
