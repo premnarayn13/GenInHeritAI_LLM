@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.middleware import RequestAndSecurityMiddleware, register_exception_handlers
 from app.api.routers import admin, auth, conversations, families, health, ingestions, runs
+from app.clients.inprocess_bie import InProcessBieClient
 from app.core.config import Env, Settings, get_settings
 from app.core.logging import configure_logging
 from app.services.container import AppContainer, build_container
@@ -32,6 +33,8 @@ def create_app(
         if cfg.env in (Env.DEV, Env.TEST) and "sqlite" in cfg.database_url.lower():
             await ctn.db.create_schema()
         await reconcile_interrupted_runs(ctn)
+        if isinstance(ctn.bie, InProcessBieClient):
+            await ctn.bie.warmup()
         try:
             yield
         finally:
