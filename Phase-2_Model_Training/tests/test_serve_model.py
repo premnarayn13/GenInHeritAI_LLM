@@ -99,3 +99,4 @@ def test_generate_and_repair_schema_parity() -> None:
     assert rep.status_code == 200
     assert rep.json()["deduction"]["conclusion"]["verdict"] == "AR"
     assert rep.json()["deduction"]["conclusion"]["margin"] == 0.9
+
