@@ -832,12 +832,111 @@ class MockBieClient(BieClient):
         return violations
 
     async def render_tokens(self, req: TokenRenderRequest) -> RenderedPrompt:
-        h_toks = " ".join(f"[H:{h.id}:{h.status}]" for h in req.lattice.hypotheses[:4])
-        p_toks = " ".join(
-            f"[{req.deidentified_ids.get(p.person_id, p.person_id)}:{p.bin_label}]" for p in req.posteriors.posteriors
-        )
-        tokens = f"{h_toks} {p_toks}".strip()
+        """Render exact PSTS-v1 BioDSL tokens and aligned multi-stream side-channels matching training."""
+        tok_list: list[str] = ["[PED_START]", "[FAM_DEF]"]
+        slots: list[int] = [0, 0]
+        gens: list[int] = [0, 0]
+        fields: list[int] = [0, 0]
+        nums: list[float | None] = [None, None]
+
+        # Build lookup maps from posteriors and compute exact kinship with proband when available
+        post_by_id = {p.person_id: p for p in req.posteriors.posteriors}
+        nodes = req.graph.nodes
+        proband_id = next((n.id for n in nodes if n.is_proband), nodes[-1].id if nodes else "")
+
+        kin_phi: dict[str, float] = {}
+        proband_f = 0.0
+        if nodes and proband_id:
+            try:
+                kin = await self.kinship(req.graph)
+                row = kin.matrix.get(proband_id, {})
+                for n in nodes:
+                    kin_phi[n.id] = float(row.get(n.id, 0.0))
+                proband_f = float(kin.inbreeding.get(proband_id, 0.0))
+            except (ValueError, KeyError, RuntimeError):
+                proband_f = 0.0
+
+        def _gen_idx(person_id: str) -> int:
+            if "I-" in person_id or "GP-" in person_id:
+                return 1
+            if "II-" in person_id or "P-" in person_id:
+                return 2
+            return 3
+
+        def _epi_tag(affected_status: str) -> str:
+            st = affected_status.upper()
+            if st in {"AFFECTED", "PRESENT", "POSITIVE", "VERIFIED_PRESENT"}:
+                return "VERIFIED_PRESENT"
+            if st in {"UNAFFECTED", "ABSENT", "NEGATIVE", "VERIFIED_ABSENT"}:
+                return "VERIFIED_ABSENT"
+            return "STRICT_UNKNOWN"
+
+        for idx, node in enumerate(nodes):
+            slot_idx = min(127, idx + 1)
+            did = req.deidentified_ids.get(node.id, node.pedigree_id or node.id)
+            fid_node = next((x for x in nodes if x.id == node.father_id), None)
+            mid_node = next((x for x in nodes if x.id == node.mother_id), None)
+            raw_fid = fid_node.pedigree_id if fid_node else node.father_id
+            raw_mid = mid_node.pedigree_id if mid_node else node.mother_id
+            fid = req.deidentified_ids.get(node.father_id, raw_fid) if node.father_id else "NONE"
+            mid = req.deidentified_ids.get(node.mother_id, raw_mid) if node.mother_id else "NONE"
+            g_idx = _gen_idx(node.pedigree_id or node.id)
+
+            tok_list.extend([f"[IND:{did}]", f"[SEX:{node.sex}]", f"[PARENTS:{fid},{mid}]"])
+            slots.extend([slot_idx, slot_idx, slot_idx])
+            gens.extend([g_idx, g_idx, g_idx])
+            fields.extend([1, 1, 1])
+            nums.extend([None, None, None])
+
+            tok_list.append(f"[EPI:{_epi_tag(node.affected_status)}]")
+            slots.append(slot_idx)
+            gens.append(g_idx)
+            fields.append(2)
+            nums.append(None)
+
+            phi = kin_phi.get(node.id, 0.0)
+            tok_list.append(f"[PHI:BIN_{int(max(0.0, min(1.0, phi)) * 10000):04d}]")
+            slots.append(slot_idx)
+            gens.append(g_idx)
+            fields.append(3)
+            nums.append(round(phi, 6))
+
+            if node.id in post_by_id:
+                post = post_by_id[node.id]
+                tok_list.append(f"[{did}:{post.bin_label}]")
+                slots.append(slot_idx)
+                gens.append(g_idx)
+                fields.append(3)
+                nums.append(round(float(post.exact), 6))
+
+        tok_list.append("[PED_END]")
+        slots.append(0)
+        gens.append(0)
+        fields.append(0)
+        nums.append(None)
+
+        for h in req.lattice.hypotheses[:4]:
+            tok_list.append(f"[H:{h.id}:{h.status}]")
+            slots.append(0)
+            gens.append(0)
+            fields.append(4)
+            nums.append(round(proband_f, 6))
+
+        tok_list.append("[FIELD:HYPOTHESIS]")
+        slots.append(0)
+        gens.append(0)
+        fields.append(4)
+        nums.append(round(proband_f, 6))
+
         return RenderedPrompt(
-            tokens=tokens,
-            side_channels={"top_hypothesis": req.lattice.top_hypothesis, "margin": req.lattice.margin},
+            tokens=" ".join(tok_list),
+            side_channels={
+                "top_hypothesis": req.lattice.top_hypothesis,
+                "margin": req.lattice.margin,
+                "proband_f": round(proband_f, 6),
+                "slots": slots,
+                "gens": gens,
+                "fields": fields,
+                "nums": nums,
+            },
         )
