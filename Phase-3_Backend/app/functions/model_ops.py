@@ -94,7 +94,11 @@ async def f064_constrained_decode_masks(
     excluded = [
         str(h["id"]) for h in lat.get("hypotheses", []) if isinstance(h, dict) and h.get("status") == "IMPOSSIBLE"
     ]
-    forbidden = [f"EXCLUDE_VIOLATION:{m}" for m in excluded]
+    forbidden: list[str] = []
+    for m in excluded:
+        forbidden.append(f"EXCLUDE_VIOLATION:{m}")
+        forbidden.append(f"[H:{m}:CONFIRMED]")
+        forbidden.append(f"[H:{m}:COMPATIBLE]")
     return json_out({"decode_masks": {"forbidden_tokens": forbidden, "blocked_modes": excluded}})
 
 
