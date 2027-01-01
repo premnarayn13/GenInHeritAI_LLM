@@ -17,13 +17,23 @@ from app.clients.models import (
 from app.core.errors import AppError, ErrorCode
 
 
+def _warmup_noop() -> bool:
+    return True
+
+
 class InProcessBieClient(MockBieClient):
     """Wraps CPU-bound Tier 1 functions in a bounded ProcessPoolExecutor (20s limit, recycled every 500 tasks)."""
 
     def __init__(self, *, max_workers: int | None = None, task_timeout_s: float = 20.0) -> None:
         workers = max_workers if max_workers is not None else max(1, (os.cpu_count() or 2) - 1)
+        self._max_workers = workers
         self._pool = ProcessPoolExecutor(max_workers=workers, max_tasks_per_child=500)
         self._task_timeout_s = task_timeout_s
+
+    async def warmup(self) -> None:
+        """Pre-spawn worker processes so first live request never hits Windows cold-spawn timeout."""
+        loop = asyncio.get_running_loop()
+        await asyncio.gather(*(loop.run_in_executor(self._pool, _warmup_noop) for _ in range(self._max_workers)))
 
     async def kinship(self, graph: PedigreeGraph) -> KinshipResult:
         loop = asyncio.get_running_loop()
