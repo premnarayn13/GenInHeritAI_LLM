@@ -15,4 +15,10 @@ data/
 .venv/
 .coverage
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+Phase-3_Backend/.env
