@@ -25,3 +25,4 @@ if ($ApiKey) {
 
 Write-Host "Starting GenInherit Tier 2 Model Server on http://${BindHost}:${Port}..." -ForegroundColor Cyan
 python @argsList
+
