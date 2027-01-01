@@ -149,7 +149,7 @@ async def run_combined_test(*, model_url: str, api_key: str) -> dict[str, Any]:
         settings = Settings(
             env=Env.TEST,
             database_url=f"sqlite+aiosqlite:///{db_path.as_posix()}",
-            bie_mode="mock",
+            bie_mode="inprocess",
             model_mode="http",
             model_url=model_url,
             model_api_key=api_key,
@@ -160,6 +160,8 @@ async def run_combined_test(*, model_url: str, api_key: str) -> dict[str, Any]:
         container = build_container(settings)
         try:
             await container.db.create_schema()
+            if hasattr(container.bie, "warmup"):
+                await container.bie.warmup()
             seeded = await _seed_family_and_user(container)
 
             # 1. Direct HttpModelClient checks against live 152M server
@@ -176,15 +178,29 @@ async def run_combined_test(*, model_url: str, api_key: str) -> dict[str, Any]:
             t_g0 = time.perf_counter()
             direct_draft = await container.model.generate_structured(
                 GenerateRequest(
-                    prompt_tokens="[H:AD:COMPATIBLE] [H:AR:IMPOSSIBLE] [H:XLR:IMPOSSIBLE] [IND:I-1]",
-                    side_channels={"top_hypothesis": "AD", "margin": 0.62},
-                    forbidden_tokens=("[H:AR:COMPATIBLE]",),
+                    prompt_tokens=(
+                        "[PED_START] [FAM_DEF] [IND:I-1] [SEX:MALE] [PARENTS:NONE,NONE] [EPI:VERIFIED_PRESENT] "
+                        "[PHI:BIN_2500] [PED_END] [H:AD:COMPATIBLE] [FIELD:HYPOTHESIS]"
+                    ),
+                    side_channels={
+                        "top_hypothesis": "AD",
+                        "margin": 0.62,
+                        "slots": [0, 0, 1, 1, 1, 1, 1, 0, 0, 0],
+                        "gens": [0, 0, 1, 1, 1, 1, 1, 0, 0, 0],
+                        "fields": [0, 0, 1, 1, 1, 2, 3, 0, 4, 4],
+                        "nums": [None, None, None, None, None, None, 0.25, None, 0.0, 0.0],
+                    },
+                    forbidden_tokens=("[H:AR:COMPATIBLE]", "[H:AR:CONFIRMED]"),
                 )
             )
             direct_gen_ms = round((time.perf_counter() - t_g0) * 1000.0, 2)
             _require(
                 not direct_draft.forbidden_token_violations,
                 f"Violations: {direct_draft.forbidden_token_violations}",
+            )
+            _require(
+                direct_draft.deduction.conclusion.get("side_channels_active") is True,
+                f"Expected side_channels_active=True, got {direct_draft.deduction.conclusion}",
             )
 
             # 2. Full FastAPI consultation pipeline via real HttpModelClient
@@ -225,7 +241,7 @@ async def run_combined_test(*, model_url: str, api_key: str) -> dict[str, Any]:
                     _require(sse.status_code == 200, f"SSE stream failed: {sse.status_code}")
                     sse_body = (await sse.aread()).decode("utf-8")
                 run_ms = round((time.perf_counter() - t_run0) * 1000.0, 2)
-                _require("event: run.completed" in sse_body, sse_body[:500])
+                _require("event: run.completed" in sse_body, sse_body[-2000:])
 
                 ans = await client.get(f"/v1/runs/{run_id}/answer", headers=headers)
                 _require(ans.status_code == 200, ans.text)
@@ -247,6 +263,7 @@ async def run_combined_test(*, model_url: str, api_key: str) -> dict[str, Any]:
                     "adapter_cache_verified": True,
                     "direct_generate": {
                         "latency_ms": direct_gen_ms,
+                        "side_channels_active": direct_draft.deduction.conclusion.get("side_channels_active"),
                         "verdict_logits": list(direct_draft.verdict_logits),
                         "raw_text": direct_draft.raw_text,
                         "conclusion": dict(direct_draft.deduction.conclusion),
